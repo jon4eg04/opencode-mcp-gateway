@@ -16,7 +16,7 @@ Gateway позволяет обычному персонализированно
 - Сначала подключаться к уже работающему экземпляру OpenCode на той же машине. Не создавать по серверу на каждый проект; не управлять чужими процессами.
 - Поддерживать API **OpenCode v2**. Первая проверяемая версия — **2.6.7**. Не поддерживать v1 и не обещать совместимость с произвольными будущими v2 без проверки контракта.
 - Сетевой маршрут до MCP endpoint выбирает оператор. Cloudflare/Tailscale, обратные прокси, VPS, DNS и TLS-терминация не являются частью ядра. Не запускать и не настраивать их автоматически.
-- Windows — первичная платформа разработки и приёмки. Сохранять переносимость ядра на Linux/macOS; реальные заявления о поддержке каждой платформы делать строго по пройденным проверкам.
+- Поддерживаемые платформы — только Windows и Ubuntu (Linux). Windows — первичная платформа разработки и приёмки; Ubuntu — серверная платформа. macOS и остальные ОС/дистрибутивы вне объёма: не разрабатывать под них специальные функции, не включать в CI и критерии приёмки, не обещать поддержку. Общую переносимость кода сохранять там, где это не требует дополнительных работ.
 - Сначала один Gateway и один сервер OpenCode. Мультиокружения — отдельный этап после приёмки; не строить заранее сервисную архитектуру.
 - Сохранить историю форка и MIT-лицензию, TypeScript, Express, MCP SDK, Zod, Vitest. Не вводить БД, очередь, микросервисы, контейнеры, framework или обязательный сторонний сервис без подтверждённой необходимости.
 
@@ -170,11 +170,11 @@ Gateway даёт доступ к coding agent с потенциальной сп
 
 ## 8. Проверки и критерии приёмки
 
-Текущая исходная линия: typecheck/build проходят, 8/11 тестов зелёные; 3 Windows failures зафиксированы в AUDIT.md. Их нельзя скрыть, но законные изменившиеся требования v1 -> v2/CLI можно заменить документированными тестами v2. Сначала characterization/regression tests для поведения, которое сохраняем, и Red -> Green -> Refactor для новых/исправляемых контрактов. Проверять тестовый TypeScript отдельно от production build. CI на Windows/Linux/macOS; unit, mock integration, контрактные fixtures, отдельные реальные acceptance tests. Не использовать реальную модель в массовых CI tests; ограниченные live-прогоны только в тестовом проекте после согласования оператора.
+Текущая исходная линия: typecheck/build проходят, 8/11 тестов зелёные; 3 Windows failures зафиксированы в AUDIT.md. Их нельзя скрыть, но законные изменившиеся требования v1 -> v2/CLI можно заменить документированными тестами v2. Сначала characterization/regression tests для поведения, которое сохраняем, и Red -> Green -> Refactor для новых/исправляемых контрактов. Проверять тестовый TypeScript отдельно от production build. CI на Windows и Ubuntu; unit, mock integration, контрактные fixtures, отдельные реальные acceptance tests. Не использовать реальную модель в массовых CI tests; ограниченные live-прогоны только в тестовом проекте после согласования оператора.
 
 | ID | Проверяемый критерий |
 |---|---|
-| A1 | Чистый install/build/typecheck (включая test types)/tests, CI на заявленных платформах; CLI init/doctor/start без elevation, корректные Windows/POSIX paths и отказ на invalid config |
+| A1 | Чистый install/build/typecheck (включая test types)/tests, CI на Windows и Ubuntu; CLI init/doctor/start без elevation, корректные Windows/POSIX paths и отказ на invalid config |
 | A2 | Локальный backend в проверенной версии: API contract, auth, JSON/204/error/timeout handling, неподдерживаемая версия/HTML не выдаются за health=ok; outage/reconnect не роняет Gateway |
 | A3 | Изолированный MCP SDK-клиент, затем обычный ChatGPT: initialize/tools/list/tools/call с подтверждённой рабочей аутентификацией; все зарегистрированные инструменты валидны; проверена передача Server Instructions при initialize и их обновление после документированного reconnect; missing/wrong auth rejected на каждом HTTP method; отсутствие утечки секретов |
 | A4 | Два разрешённых test projects и один запрещённый: list, create/find existing, projectId/sessionId mismatch, stale/foreign ID, cursor reuse, path traversal, symlink/junction, move/history и удалённые файлы diff; отсутствие выхода за scope после изменения конфигурации |
