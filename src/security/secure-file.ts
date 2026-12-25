@@ -39,6 +39,15 @@ export type ProtectedFileOptions = {
   aclOps?: WindowsAclOps;
 };
 
+function windowsPowerShellEnv(filePath: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ACL_PROBE_PATH: filePath };
+  // GitHub's pwsh shell exports a PSModulePath that makes Windows PowerShell
+  // 5.1 fail to load Microsoft.PowerShell.Security (Get-Acl). Let powershell.exe
+  // compute its own module path instead.
+  delete env.PSModulePath;
+  return env;
+}
+
 function defaultWindowsAclOps(): WindowsAclOps {
   return {
     getCurrentUserSid: async () => {
@@ -69,7 +78,7 @@ function defaultWindowsAclOps(): WindowsAclOps {
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", script],
         {
-          env: { ...process.env, ACL_PROBE_PATH: filePath },
+          env: windowsPowerShellEnv(filePath),
           timeout: 10_000,
           windowsHide: true
         }
@@ -232,7 +241,7 @@ function readEffectiveAclSync(filePath: string): WindowsAcl {
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", script],
     {
-      env: { ...process.env, ACL_PROBE_PATH: filePath },
+      env: windowsPowerShellEnv(filePath),
       encoding: "utf8",
       timeout: 10_000,
       windowsHide: true
