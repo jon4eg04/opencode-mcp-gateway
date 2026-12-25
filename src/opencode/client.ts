@@ -56,7 +56,12 @@ export type OpencodeRequestOptions<T> = {
   location?: string;
   body?: unknown;
   expectStatus?: number | number[];
+  deadlineAt?: number;
   decode?: (value: unknown) => T;
+};
+
+export type OpencodeCallContext = {
+  deadlineAt?: number;
 };
 
 export type OpencodeServerInfo = {
@@ -400,6 +405,17 @@ export class OpencodeClient {
       body = JSON.stringify(options.body);
     }
 
+    let timeoutMs = this.timeoutMs;
+    if (options.deadlineAt !== undefined) {
+      const remaining = options.deadlineAt - Date.now();
+      if (remaining <= 0) {
+        throw clientError("TIMEOUT_OR_UNKNOWN", "OpenCode backend request timed out", {
+          retryable: true
+        });
+      }
+      timeoutMs = Math.min(timeoutMs, remaining);
+    }
+
     let response: Response;
     try {
       response = await fetchWithTimeout(
@@ -410,7 +426,7 @@ export class OpencodeClient {
           ...(body !== undefined ? { body } : {}),
           redirect: "manual"
         },
-        this.timeoutMs,
+        timeoutMs,
         this.maxResponseBytes,
         this.fetchImpl
       );
@@ -467,11 +483,12 @@ export class OpencodeClient {
     }
   }
 
-  async getInfo(): Promise<OpencodeServerInfo> {
+  async getInfo(context: OpencodeCallContext = {}): Promise<OpencodeServerInfo> {
     const info = await this.request({
       method: "GET",
       path: "/api/info",
       expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => serverInfoSchema.parse(value)
     });
     if (info.version !== SUPPORTED_OPENCODE_VERSION) {
@@ -488,7 +505,10 @@ export class OpencodeClient {
     };
   }
 
-  async listSessions(options: OpencodeSessionListOptions): Promise<OpencodeSessionListResult> {
+  async listSessions(
+    options: OpencodeSessionListOptions,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeSessionListResult> {
     const query: Record<string, OpencodeQueryValue> = {
       directory: options.directory,
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
@@ -500,12 +520,16 @@ export class OpencodeClient {
       path: "/api/session",
       query,
       expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => sessionListEnvelopeSchema.parse(value)
     });
     return { sessions: result.data, cursor: result.cursor };
   }
 
-  async createSession(input: OpencodeCreateSessionInput): Promise<OpencodeSession> {
+  async createSession(
+    input: OpencodeCreateSessionInput,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeSession> {
     const body = {
       id: input.id,
       ...(input.title !== undefined ? { title: input.title } : {}),
@@ -517,16 +541,21 @@ export class OpencodeClient {
       path: "/api/session",
       body,
       expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => sessionEnvelopeSchema.parse(value)
     });
     return result.data;
   }
 
-  async getSession(sessionId: string): Promise<OpencodeSession> {
+  async getSession(
+    sessionId: string,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeSession> {
     const result = await this.request({
       method: "GET",
       path: `/api/session/${encodeURIComponent(sessionId)}`,
       expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => sessionEnvelopeSchema.parse(value)
     });
     return result.data;
@@ -534,7 +563,8 @@ export class OpencodeClient {
 
   async listLocationSwitchedEvents(
     sessionId: string,
-    options: { limit?: number; cursor?: string } = {}
+    options: { limit?: number; cursor?: string } = {},
+    context: OpencodeCallContext = {}
   ): Promise<OpencodeLocationSwitchListResult> {
     const query: Record<string, OpencodeQueryValue> = {
       type: "location-switched",
@@ -546,6 +576,7 @@ export class OpencodeClient {
       path: `/api/session/${encodeURIComponent(sessionId)}/message`,
       query,
       expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => locationSwitchEnvelopeSchema.parse(value)
     });
     return { events: result.data, cursor: result.cursor };

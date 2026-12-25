@@ -52,6 +52,9 @@ type Behavior = {
   failListStatus?: number;
   returnHtmlOnList?: boolean;
   corruptSessionEnvelope?: boolean;
+  infoVersion?: string;
+  failInfoStatus?: number;
+  messageDelayMs?: number;
 };
 
 export type SessionBackendOptions = {
@@ -157,7 +160,12 @@ export async function startSessionBackend(
     }
 
     if (method === "GET" && pathname === "/api/info") {
-      sendJson(res, 200, loadFixture("responses/server-info.json"));
+      if (behavior.failInfoStatus) {
+        sendJson(res, behavior.failInfoStatus, { error: "info_unavailable" });
+        return;
+      }
+      const info = loadFixture<Record<string, unknown>>("responses/server-info.json");
+      sendJson(res, 200, { ...info, ...(behavior.infoVersion ? { version: behavior.infoVersion } : {}) });
       return;
     }
 
@@ -269,6 +277,9 @@ export async function startSessionBackend(
 
     const messages = pathname.match(/^\/api\/session\/([^/]+)\/message$/);
     if (method === "GET" && messages) {
+      if (behavior.messageDelayMs && behavior.messageDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, behavior.messageDelayMs));
+      }
       const sessionId = decodeURIComponent(messages[1] ?? "");
       if (!sessions.some((item) => item.id === sessionId)) {
         sendJson(res, 404, { error: "session_not_found" });

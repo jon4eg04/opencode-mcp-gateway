@@ -23,6 +23,8 @@ const MAX_REQUEST_ID_LENGTH = 128;
 const MAX_SESSION_ID_LENGTH = 128;
 const MAX_PROVENANCE_PAGES = 10;
 const PROVENANCE_PAGE_SIZE = 50;
+const DEFAULT_OPERATION_DEADLINE_MS = 15_000;
+const DEFAULT_MAX_OPERATION_REQUESTS = 64;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const SESSION_ID_PATTERN = /^ses[A-Za-z0-9._-]*$/;
@@ -74,6 +76,17 @@ export type CreateSessionInput = {
   projectId: string;
   title: string;
   requestId: string;
+};
+
+export type SessionAccessorOptions = {
+  operationDeadlineMs?: number;
+  maxOperationRequests?: number;
+  now?: () => number;
+};
+
+type OperationContext = {
+  deadlineAt: number;
+  remainingRequests: number;
 };
 
 function isInsideProject(project: ProjectConfig, directory: string): boolean {
@@ -138,11 +151,20 @@ function mapClientError(error: unknown): ToolError {
 }
 
 export class SessionAccessor {
+  private readonly operationDeadlineMs: number;
+  private readonly maxOperationRequests: number;
+  private readonly now: () => number;
+
   constructor(
     private readonly client: OpencodeClient,
     private readonly registry: ProjectRegistry,
-    private readonly cursors: SessionCursorStore = new SessionCursorStore()
-  ) {}
+    private readonly cursors: SessionCursorStore = new SessionCursorStore(),
+    options: SessionAccessorOptions = {}
+  ) {
+    this.operationDeadlineMs = options.operationDeadlineMs ?? DEFAULT_OPERATION_DEADLINE_MS;
+    this.maxOperationRequests = options.maxOperationRequests ?? DEFAULT_MAX_OPERATION_REQUESTS;
+    this.now = options.now ?? (() => Date.now());
+  }
 
   async listSessions(input: ListSessionsInput): Promise<ListSessionsResult> {
     try {
@@ -197,22 +219,24 @@ export class SessionAccessor {
         nativeCursor = stored.nativeCursor;
       }
 
-      let page;
-      try {
-        page = await this.client.listSessions({
-          directory: project.directory,
-          limit,
-          ...(search ? { search } : {}),
-          ...(nativeCursor ? { cursor: nativeCursor } : {})
-        });
-      } catch (error) {
-        throw mapClientError(error);
-      }
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      const page = await this.backend(operation, (deadlineAt) =>
+        this.client.listSessions(
+          {
+            directory: project.directory,
+            limit,
+            ...(search ? { search } : {}),
+            ...(nativeCursor ? { cursor: nativeCursor } : {})
+          },
+          { deadlineAt }
+        )
+      );
 
       const sessions: PublicSession[] = [];
       for (const session of page.sessions) {
         try {
-          sessions.push(await this.guardedSession(project, session));
+          sessions.push(await this.guardedSession(project, session, operation));
         } catch (error) {
           if (
             error instanceof ToolError &&
@@ -248,12 +272,11 @@ export class SessionAccessor {
     try {
       const project = this.verifiedProject(input.projectId);
       this.validateSessionId(input.sessionId);
-      let session;
-      try {
-        session = await this.client.getSession(input.sessionId);
-      } catch (error) {
-        throw mapClientError(error);
-      }
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      const session = await this.backend(operation, (deadlineAt) =>
+        this.client.getSession(input.sessionId, { deadlineAt })
+      );
       if (session.id !== input.sessionId) {
         throw new ToolError(
           "PROTOCOL",
@@ -261,7 +284,7 @@ export class SessionAccessor {
           false
         );
       }
-      const guarded = await this.guardedSession(project, session);
+      const guarded = await this.guardedSession(project, session, operation);
       return { projectId: project.id, session: guarded };
     } catch (error) {
       throw mapClientError(error);
@@ -295,28 +318,68 @@ export class SessionAccessor {
         );
       }
 
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
       const nativeId = nativeSessionId(project.id, input.requestId);
       let created: OpencodeSession;
       try {
-        created = await this.client.createSession({
-          id: nativeId,
-          title,
-          location: { directory: project.directory }
-        });
+        created = await this.backend(operation, (deadlineAt) =>
+          this.client.createSession(
+            {
+              id: nativeId,
+              title,
+              location: { directory: project.directory }
+            },
+            { deadlineAt }
+          )
+        );
       } catch (error) {
         if (
-          error instanceof OpencodeClientError &&
+          error instanceof ToolError &&
           (error.code === "TIMEOUT_OR_UNKNOWN" || error.code === "UPSTREAM_UNAVAILABLE")
         ) {
-          const reconciled = await this.reconcileCreate(project, nativeId, title);
+          const reconciled = await this.reconcileCreate(project, nativeId, title, operation);
           if (reconciled) {
             return { projectId: project.id, requestId: input.requestId, session: reconciled };
           }
         }
-        throw mapClientError(error);
+        throw error;
       }
-      const session = await this.validateCreateResult(project, created, nativeId, title);
+      const session = await this.validateCreateResult(project, created, nativeId, title, operation);
       return { projectId: project.id, requestId: input.requestId, session };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  private startOperation(): OperationContext {
+    return {
+      deadlineAt: this.now() + this.operationDeadlineMs,
+      remainingRequests: this.maxOperationRequests
+    };
+  }
+
+  private async ensureCompatible(operation: OperationContext): Promise<void> {
+    await this.backend(operation, (deadlineAt) => this.client.getInfo({ deadlineAt }));
+  }
+
+  private async backend<T>(
+    operation: OperationContext,
+    call: (deadlineAt: number) => Promise<T>
+  ): Promise<T> {
+    if (this.now() > operation.deadlineAt) {
+      throw new ToolError("TIMEOUT_OR_UNKNOWN", "Operation deadline exceeded", false);
+    }
+    if (operation.remainingRequests <= 0) {
+      throw new ToolError("TIMEOUT_OR_UNKNOWN", "Operation request budget exceeded", false);
+    }
+    operation.remainingRequests -= 1;
+    try {
+      const result = await call(operation.deadlineAt);
+      if (this.now() > operation.deadlineAt) {
+        throw new ToolError("TIMEOUT_OR_UNKNOWN", "Operation deadline exceeded", false);
+      }
+      return result;
     } catch (error) {
       throw mapClientError(error);
     }
@@ -325,23 +388,27 @@ export class SessionAccessor {
   private async reconcileCreate(
     project: ProjectConfig,
     nativeId: string,
-    title: string
+    title: string,
+    operation: OperationContext
   ): Promise<PublicSession | null> {
     let existing: OpencodeSession;
     try {
-      existing = await this.client.getSession(nativeId);
+      existing = await this.backend(operation, (deadlineAt) =>
+        this.client.getSession(nativeId, { deadlineAt })
+      );
     } catch (error) {
-      if (error instanceof OpencodeClientError && error.code === "NOT_FOUND") return null;
+      if (error instanceof ToolError && error.code === "NOT_FOUND") return null;
       return null;
     }
-    return await this.validateCreateResult(project, existing, nativeId, title);
+    return await this.validateCreateResult(project, existing, nativeId, title, operation);
   }
 
   private async validateCreateResult(
     project: ProjectConfig,
     session: OpencodeSession,
     nativeId: string,
-    title: string
+    title: string,
+    operation: OperationContext
   ): Promise<PublicSession> {
     if (session.id !== nativeId) {
       throw new ToolError(
@@ -357,12 +424,13 @@ export class SessionAccessor {
         false
       );
     }
-    return await this.guardedSession(project, session);
+    return await this.guardedSession(project, session, operation);
   }
 
   private async guardedSession(
     project: ProjectConfig,
-    session: OpencodeSession
+    session: OpencodeSession,
+    operation: OperationContext
   ): Promise<PublicSession> {
     if (
       typeof session.id !== "string" ||
@@ -374,31 +442,55 @@ export class SessionAccessor {
     if (!isInsideProject(project, session.location.directory)) {
       throw new ToolError("SCOPE", "Session is outside the selected project", false);
     }
-    await this.assertProvenance(project, session.id);
+    if (session.parentID !== undefined || session.fork !== undefined) {
+      throw new ToolError(
+        "SCOPE",
+        "Inherited session history provenance cannot be verified",
+        false
+      );
+    }
+    await this.assertProvenance(project, session.id, operation);
     return toPublicSession(project.id, session);
   }
 
-  private async assertProvenance(project: ProjectConfig, sessionId: string): Promise<void> {
+  private async assertProvenance(
+    project: ProjectConfig,
+    sessionId: string,
+    operation: OperationContext
+  ): Promise<void> {
     let cursor: string | undefined;
     for (let pageNumber = 0; pageNumber < MAX_PROVENANCE_PAGES; pageNumber += 1) {
-      let page;
-      try {
-        page = await this.client.listLocationSwitchedEvents(sessionId, {
-          limit: PROVENANCE_PAGE_SIZE,
-          ...(cursor ? { cursor } : {})
-        });
-      } catch (error) {
-        throw mapClientError(error);
-      }
+      const page = await this.backend(operation, (deadlineAt) =>
+        this.client.listLocationSwitchedEvents(
+          sessionId,
+          {
+            limit: PROVENANCE_PAGE_SIZE,
+            ...(cursor ? { cursor } : {})
+          },
+          { deadlineAt }
+        )
+      );
       for (const event of page.events) {
         if (!isInsideProject(project, event.location.directory)) {
-          throw new ToolError("SCOPE", "Session history provenance is outside the selected project", false);
+          throw new ToolError(
+            "SCOPE",
+            "Session history provenance is outside the selected project",
+            false
+          );
         }
         if (event.previous === null) {
-          throw new ToolError("SCOPE", "Session history provenance cannot be verified", false);
+          throw new ToolError(
+            "SCOPE",
+            "Session history provenance cannot be verified",
+            false
+          );
         }
         if (!isInsideProject(project, event.previous.location.directory)) {
-          throw new ToolError("SCOPE", "Session history provenance is outside the selected project", false);
+          throw new ToolError(
+            "SCOPE",
+            "Session history provenance is outside the selected project",
+            false
+          );
         }
       }
       if (!page.cursor.next) return;
