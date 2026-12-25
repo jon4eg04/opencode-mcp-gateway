@@ -147,10 +147,37 @@ function validatePath(path: string): void {
     path.includes("?") ||
     path.includes("#") ||
     path.includes("\\") ||
-    /[\0\r\n]/.test(path) ||
-    path.split("/").includes("..")
+    /[\0\r\n]/.test(path)
   ) {
     throw clientError("VALIDATION", "OpenCode operation path must be a safe /api/ path");
+  }
+  const segments = path.split("/").slice(2);
+  if (segments.length === 0 || segments.some((segment) => segment.length === 0)) {
+    throw clientError("VALIDATION", "OpenCode operation path must not contain empty segments");
+  }
+  for (const segment of segments) {
+    let decoded = segment;
+    for (let pass = 0; pass < 4; pass += 1) {
+      let next: string;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        throw clientError("VALIDATION", "OpenCode operation path has invalid percent-encoding");
+      }
+      if (
+        next === "." ||
+        next === ".." ||
+        /[\/\\\0\r\n]/.test(next) ||
+        next.length === 0
+      ) {
+        throw clientError("VALIDATION", "OpenCode operation path contains an unsafe segment");
+      }
+      if (next === decoded) break;
+      decoded = next;
+      if (pass === 3) {
+        throw clientError("VALIDATION", "OpenCode operation path encoding is ambiguous");
+      }
+    }
   }
 }
 
@@ -179,6 +206,20 @@ export class OpencodeClient {
     }
 
     const url = new URL(`${this.baseUrl}${options.path}`);
+    if (url.pathname !== options.path) {
+      throw clientError("VALIDATION", "OpenCode operation path was altered by URL normalization");
+    }
+    if (options.query) {
+      for (const key of Object.keys(options.query)) {
+        const normalized = key.toLowerCase();
+        if (normalized === "location" || normalized.startsWith("location[")) {
+          throw clientError(
+            "VALIDATION",
+            "Query parameters cannot override the operation-controlled location"
+          );
+        }
+      }
+    }
     if (options.location !== undefined) {
       url.searchParams.set("location[directory]", options.location);
     }

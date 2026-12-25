@@ -271,6 +271,91 @@ describe("OpenCode v2 typed client", () => {
     expect(calls[0]!.init.redirect).toBe("manual");
   });
 
+  it("rejects URL-normalized and percent-encoded dot-segment path escapes before fetching", async () => {
+    const { client, calls } = makeClient(async () => jsonResponse({}));
+    for (const path of [
+      "/api/%2e%2e/session",
+      "/api/%2E%2E/session",
+      "/api/%252e%252e/session",
+      "/api/session/%2e%2e/other",
+      "/api/session/..%2f..%2fadmin",
+      "/api/session/%2fetc",
+      "/api/session/%5c..%5cadmin"
+    ]) {
+      const error = await rejectionOf(
+        client.request({ method: "GET", path, decode: (value) => value })
+      );
+      expect(error.code, path).toBe("VALIDATION");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("forbids query parameters from overriding the operation-controlled location", async () => {
+    const { client, calls } = makeClient(async () => jsonResponse({ data: [] }));
+    for (const query of [
+      { "location[directory]": "/forbidden" },
+      { location: "/forbidden" }
+    ]) {
+      const error = await rejectionOf(
+        client.request({
+          method: "GET",
+          path: "/api/agent",
+          location: "/workspace/example-project",
+          query,
+          decode: (value) => value
+        })
+      );
+      expect(error.code).toBe("VALIDATION");
+      expect(error.message).toMatch(/location/i);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("does not automatically retry write requests after timeout, network failure or 5xx", async () => {
+    const timeoutCalls: RecordedCall[] = [];
+    const timeoutClient = new OpencodeClient({
+      baseUrl: "http://127.0.0.1:4096",
+      username: "u",
+      password: "p",
+      timeoutMs: 30,
+      fetchImpl: async (input, init = {}) => {
+        timeoutCalls.push({ url: String(input), init });
+        return await new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+    }) as TestClient;
+    const timedOut = await rejectionOf(
+      timeoutClient.request({
+        method: "POST",
+        path: "/api/session",
+        body: { title: "fixture", location: { directory: "/workspace/example-project" } }
+      })
+    );
+    expect(timedOut.code).toBe("TIMEOUT_OR_UNKNOWN");
+    expect(timeoutCalls).toHaveLength(1);
+
+    const network = makeClient(async () => {
+      throw new TypeError("socket closed");
+    });
+    const networkError = await rejectionOf(
+      network.client.request({ method: "POST", path: "/api/session", body: {} })
+    );
+    expect(networkError.code).toBe("UPSTREAM_UNAVAILABLE");
+    expect(network.calls).toHaveLength(1);
+
+    const serverError = makeClient(async () =>
+      jsonResponse({ error: "upstream failure" }, 503)
+    );
+    const failed = await rejectionOf(
+      serverError.client.request({ method: "POST", path: "/api/session", body: {} })
+    );
+    expect(failed.code).toBe("UPSTREAM_UNAVAILABLE");
+    expect(serverError.calls).toHaveLength(1);
+  });
+
   it("rejects HTML served with HTTP 200 instead of JSON", async () => {
     const sentinel = "HTML_SENTINEL_SECRET";
     const { client } = makeClient(async () =>
