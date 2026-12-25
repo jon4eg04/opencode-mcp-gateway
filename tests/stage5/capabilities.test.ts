@@ -2,6 +2,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/env.js";
+import { validateConfiguredPermissionRules } from "../../src/security/permissions.js";
 import {
   BACKEND_PASSWORD,
   VALID_TOKEN,
@@ -891,25 +892,31 @@ describe("stage 5 permission configuration", () => {
       { action: "edit", resource: "safe.txt", effect: "allow" }
     ]);
 
+    const invalidPath = join(root, "invalid-wildcard-allow.json");
+    await writeJson(invalidPath, {
+      ...validConfigObject({ projectDir }),
+      projects: [
+        {
+          id: "project-a",
+          name: "Project A",
+          directory: projectDir,
+          permissions: [{ action: "*", resource: "*", effect: "allow" }]
+        }
+      ]
+    });
+    expect(() => loadConfig(["--config", invalidPath])).toThrow(
+      /permission|config|invalid|allow/i
+    );
+
     for (const invalidRules of [
       [{ action: "*", resource: "*", effect: "allow" }],
       [{ action: "", resource: "*", effect: "deny" }],
       [{ action: "*", resource: "*", effect: "admin" }],
       "not-an-array"
     ]) {
-      const invalidPath = join(root, `invalid-${Math.random().toString(16).slice(2)}.json`);
-      await writeJson(invalidPath, {
-        ...validConfigObject({ projectDir }),
-        projects: [
-          {
-            id: "project-a",
-            name: "Project A",
-            directory: projectDir,
-            permissions: invalidRules
-          }
-        ]
-      });
-      expect(() => loadConfig(["--config", invalidPath])).toThrow(/permission|config|invalid|allow/i);
+      expect(() => validateConfiguredPermissionRules(invalidRules)).toThrow(
+        /permission|config|invalid|allow/i
+      );
     }
   });
 });
