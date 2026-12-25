@@ -2,6 +2,10 @@ import { UserError } from "../errors.js";
 
 const DEFAULT_MAX_BYTES = 256 * 1024;
 
+export class FetchTimeoutError extends UserError {}
+export class FetchSizeLimitError extends UserError {}
+export class FetchTransportError extends UserError {}
+
 async function readBodyBounded(
   response: Response,
   maxBytes: number
@@ -18,7 +22,7 @@ async function readBodyBounded(
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => undefined);
-        throw new UserError(`Response body exceeds the ${maxBytes} byte size limit`);
+        throw new FetchSizeLimitError(`Response body exceeds the ${maxBytes} byte size limit`);
       }
       chunks.push(value);
     }
@@ -40,7 +44,8 @@ export async function fetchWithTimeout(
   input: string | URL,
   init: RequestInit = {},
   timeoutMs = 15_000,
-  maxBytes = DEFAULT_MAX_BYTES
+  maxBytes = DEFAULT_MAX_BYTES,
+  fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const controller = new AbortController();
   let timedOut = false;
@@ -50,7 +55,7 @@ export async function fetchWithTimeout(
   }, timeoutMs);
 
   try {
-    const response = await fetch(input, {
+    const response = await fetchImpl(input, {
       ...init,
       redirect: init.redirect ?? "error",
       signal: controller.signal
@@ -70,10 +75,10 @@ export async function fetchWithTimeout(
     });
   } catch (error) {
     if (timedOut) {
-      throw new UserError(`Request timed out after ${timeoutMs} ms`);
+      throw new FetchTimeoutError(`Request timed out after ${timeoutMs} ms`);
     }
     if (error instanceof UserError) throw error;
-    throw new UserError("Backend request failed");
+    throw new FetchTransportError("Backend request failed");
   } finally {
     clearTimeout(timer);
   }

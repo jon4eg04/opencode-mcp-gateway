@@ -1,50 +1,414 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { describe, expect, it } from "vitest";
 import { OpencodeClient } from "../src/opencode/client.js";
+import { loadFixture } from "./helpers/opencode-v2-mock.js";
 
-describe("OpencodeClient", () => {
-  it("sends basic auth and JSON payloads", async () => {
-    const calls: Array<{ url: string; init: RequestInit }> = [];
-    const fetchImpl: typeof fetch = async (url, init = {}) => {
-      calls.push({ url: String(url), init });
-      return new Response(JSON.stringify({ id: "ses_1" }), { status: 200, headers: { "content-type": "application/json" } });
-    };
+type RecordedCall = {
+  url: string;
+  init: RequestInit;
+};
 
-    const client = new OpencodeClient({ baseUrl: "http://127.0.0.1:4096/", username: "u", password: "p", fetchImpl });
-    await client.createSession("Title");
+type ClientErrorShape = {
+  code?: string;
+  retryable?: boolean;
+  message?: string;
+  name?: string;
+};
 
-    expect(calls[0]?.url).toBe("http://127.0.0.1:4096/session");
-    expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(`Basic ${Buffer.from("u:p").toString("base64")}`);
-    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ title: "Title" });
+type TestClient = OpencodeClient & {
+  getInfo: () => Promise<{ version: string; capabilities: { persistentPty: boolean | null } | null }>;
+  request: <T>(options: {
+    method?: "GET" | "POST" | "DELETE";
+    path: string;
+    query?: Record<string, string | number | boolean | undefined>;
+    location?: string;
+    body?: unknown;
+    expectStatus?: number | number[];
+    decode?: (value: unknown) => T;
+  }) => Promise<T>;
+};
+
+function makeClient(
+  fetchImpl: typeof fetch,
+  extra: { timeoutMs?: number; maxResponseBytes?: number } = {}
+): { client: TestClient; calls: RecordedCall[] } {
+  const calls: RecordedCall[] = [];
+  const wrapped: typeof fetch = async (input, init = {}) => {
+    calls.push({ url: String(input), init });
+    return await fetchImpl(input, init);
+  };
+  const client = new OpencodeClient({
+    baseUrl: "http://127.0.0.1:4096/",
+    username: "fixture-user",
+    password: "fixture-backend-password",
+    fetchImpl: wrapped,
+    ...extra
+  }) as TestClient;
+  return { client, calls };
+}
+
+function jsonResponse(value: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json", ...headers }
+  });
+}
+
+async function rejectionOf(promise: Promise<unknown>): Promise<ClientErrorShape> {
+  try {
+    await promise;
+  } catch (error) {
+    return error as ClientErrorShape;
+  }
+  throw new Error("Expected the client call to reject");
+}
+
+async function withHttpServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+}
+
+describe("OpenCode v2 typed client", () => {
+  it("calls GET /api/info with Basic Auth and returns only the safe ServerInfo DTO", async () => {
+    const fixture = loadFixture<Record<string, unknown>>("responses/server-info.json");
+    const { client, calls } = makeClient(async () => jsonResponse(fixture));
+
+    const info = await client.getInfo();
+
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.url).toBe("http://127.0.0.1:4096/api/info");
+    expect((call.init.method ?? "GET").toUpperCase()).toBe("GET");
+    expect(call.init.body).toBeUndefined();
+    expect(call.init.redirect).toBe("manual");
+    const headers = new Headers(call.init.headers);
+    expect(headers.get("accept")).toBe("application/json");
+    expect(headers.get("authorization")).toBe(
+      `Basic ${Buffer.from("fixture-user:fixture-backend-password").toString("base64")}`
+    );
+
+    expect(info).toEqual({
+      version: "2.6.7",
+      capabilities: { persistentPty: false }
+    });
+    const serialized = JSON.stringify(info);
+    expect(serialized).not.toContain("fixture-host");
+    expect(serialized).not.toContain("/workspace");
+    expect(serialized).not.toContain("127.0.0.1:4096");
   });
 
-  it("uses prompt_async for async messages", async () => {
-    const calls: string[] = [];
-    const fetchImpl: typeof fetch = async (url) => {
-      calls.push(String(url));
-      return new Response(null, { status: 204 });
-    };
-
-    const client = new OpencodeClient({ baseUrl: "http://localhost:4096", fetchImpl });
-    await client.sendMessage({ sessionId: "abc", text: "hello", async: true });
-    expect(calls[0]).toBe("http://localhost:4096/session/abc/prompt_async");
+  it("does not expose the retired v1 client methods", () => {
+    const { client } = makeClient(async () => jsonResponse({}));
+    const retired = client as unknown as Record<string, unknown>;
+    for (const method of [
+      "health",
+      "listSessions",
+      "createSession",
+      "getSession",
+      "getSessionStatus",
+      "abortSession",
+      "getMessages",
+      "sendMessage",
+      "runCommand",
+      "getDiff",
+      "respondPermission",
+      "readFile",
+      "findFiles",
+      "fileStatus",
+      "vcs",
+      "listAgents",
+      "listCommands",
+      "listProviders",
+      "getProviderAuthMethods",
+      "getConfigProviders"
+    ]) {
+      expect(retired[method], method).toBeUndefined();
+    }
   });
 
-  it("can request provider and model configuration", async () => {
-    const calls: string[] = [];
-    const fetchImpl: typeof fetch = async (url) => {
-      calls.push(String(url));
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
-    };
+  it("encodes v2 location query parameters and preserves response envelopes for decoders", async () => {
+    const fixture = loadFixture<{ location: unknown; data: unknown[] }>(
+      "responses/agent-list.json"
+    );
+    const { client, calls } = makeClient(async () => jsonResponse(fixture));
 
-    const client = new OpencodeClient({ baseUrl: "http://localhost:4096", fetchImpl });
-    await client.listProviders();
-    await client.getProviderAuthMethods();
-    await client.getConfigProviders();
+    const decoded = await client.request({
+      method: "GET",
+      path: "/api/agent",
+      location: "/workspace/example-project",
+      query: { limit: 25, search: "a b", ignored: undefined },
+      decode: (value) => {
+        expect(value).toMatchObject({
+          location: { directory: "/workspace/example-project" },
+          data: expect.any(Array)
+        });
+        return value as typeof fixture;
+      }
+    });
 
-    expect(calls).toEqual([
-      "http://localhost:4096/provider",
-      "http://localhost:4096/provider/auth",
-      "http://localhost:4096/config/providers"
-    ]);
+    expect(decoded).toEqual(fixture);
+    const url = new URL(calls[0]!.url);
+    expect(url.pathname).toBe("/api/agent");
+    expect(url.searchParams.get("location[directory]")).toBe("/workspace/example-project");
+    expect(url.searchParams.get("limit")).toBe("25");
+    expect(url.searchParams.get("search")).toBe("a b");
+    expect(url.searchParams.has("ignored")).toBe(false);
+    expect(new Headers(calls[0]!.init.headers).get("authorization")).toMatch(/^Basic /);
+  });
+
+  it("sends JSON bodies with exact paths and unwraps data envelopes through decoders", async () => {
+    const fixture = loadFixture<{ data: { id: string } }>("responses/session-created.json");
+    const { client, calls } = makeClient(async () => jsonResponse(fixture));
+
+    const id = await client.request({
+      method: "POST",
+      path: "/api/session",
+      body: {
+        title: "Fixture session",
+        location: { directory: "/workspace/example-project" }
+      },
+      decode: (value) => (value as typeof fixture).data.id
+    });
+
+    expect(id).toBe("ses_fixture_created");
+    expect(calls[0]!.url).toBe("http://127.0.0.1:4096/api/session");
+    expect((calls[0]!.init.method ?? "").toUpperCase()).toBe("POST");
+    const headers = new Headers(calls[0]!.init.headers);
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+      title: "Fixture session",
+      location: { directory: "/workspace/example-project" }
+    });
+  });
+
+  it("accepts an expected empty 204 response without parsing JSON", async () => {
+    let decodeCalled = false;
+    const { client, calls } = makeClient(async () => new Response(null, { status: 204 }));
+
+    const result = await client.request({
+      method: "POST",
+      path: "/api/session/ses_fixture/interrupt",
+      query: { resume: false },
+      expectStatus: 204,
+      decode: () => {
+        decodeCalled = true;
+        return "unexpected";
+      }
+    });
+
+    expect(result).toBeUndefined();
+    expect(decodeCalled).toBe(false);
+    expect(calls[0]!.url).toBe("http://127.0.0.1:4096/api/session/ses_fixture/interrupt?resume=false");
+  });
+
+  it("rejects unexpected 204 and empty 200 JSON responses as protocol errors", async () => {
+    for (const response of [
+      () => new Response(null, { status: 204 }),
+      () => new Response("", { status: 200, headers: { "content-type": "application/json" } })
+    ]) {
+      const { client } = makeClient(async () => response());
+      const error = await rejectionOf(client.getInfo());
+      expect(error.code).toBe("PROTOCOL");
+      expect(error.retryable).toBe(false);
+      expect(error.message).not.toContain("fixture-backend-password");
+    }
+  });
+
+  it("maps HTTP failures to stable typed errors without leaking upstream bodies or credentials", async () => {
+    const sentinel = "UPSTREAM_SENTINEL_SECRET_42";
+    const cases = [
+      { status: 400, code: "VALIDATION", retryable: false },
+      { status: 401, code: "AUTH", retryable: false },
+      { status: 404, code: "NOT_FOUND", retryable: false },
+      { status: 409, code: "BUSY", retryable: false },
+      { status: 503, code: "UPSTREAM_UNAVAILABLE", retryable: true },
+      { status: 500, code: "UPSTREAM_UNAVAILABLE", retryable: true }
+    ] as const;
+
+    for (const testCase of cases) {
+      const { client } = makeClient(async () =>
+        jsonResponse({ error: sentinel, password: "fixture-backend-password" }, testCase.status)
+      );
+      const error = await rejectionOf(client.getInfo());
+      expect(error.code, String(testCase.status)).toBe(testCase.code);
+      expect(error.retryable, String(testCase.status)).toBe(testCase.retryable);
+      expect(error.message).toBeTruthy();
+      expect(error.message).not.toContain(sentinel);
+      expect(error.message).not.toContain("fixture-backend-password");
+    }
+  });
+
+  it("rejects redirects without following them or forwarding credentials", async () => {
+    const sentinel = "REDIRECT_SENTINEL_SECRET";
+    const { client, calls } = makeClient(async () =>
+      new Response(sentinel, {
+        status: 302,
+        headers: { location: "http://evil.example/steal", "content-type": "text/html" }
+      })
+    );
+
+    const error = await rejectionOf(client.getInfo());
+
+    expect(error.code).toBe("PROTOCOL");
+    expect(error.retryable).toBe(false);
+    expect(error.message).toMatch(/redirect/i);
+    expect(error.message).not.toContain(sentinel);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.init.redirect).toBe("manual");
+  });
+
+  it("rejects HTML served with HTTP 200 instead of JSON", async () => {
+    const sentinel = "HTML_SENTINEL_SECRET";
+    const { client } = makeClient(async () =>
+      new Response(`<html>${sentinel}</html>`, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" }
+      })
+    );
+
+    const error = await rejectionOf(client.getInfo());
+    expect(error.code).toBe("PROTOCOL");
+    expect(error.message).toMatch(/non-JSON/i);
+    expect(error.message).not.toContain(sentinel);
+  });
+
+  it("rejects malformed JSON without exposing its contents", async () => {
+    const sentinel = "MALFORMED_SENTINEL_SECRET";
+    const { client } = makeClient(async () =>
+      new Response(`{"version":"2.6.7","hostname":"${sentinel}"`, {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      })
+    );
+
+    const error = await rejectionOf(client.getInfo());
+    expect(error.code).toBe("PROTOCOL");
+    expect(error.message).toMatch(/invalid JSON/i);
+    expect(error.message).not.toContain(sentinel);
+  });
+
+  it("validates ServerInfo strictly at runtime", async () => {
+    const fixture = loadFixture<Record<string, unknown>>("responses/server-info.json");
+    for (const invalid of [
+      { ...fixture, version: undefined },
+      { ...fixture, pid: "not-a-number" },
+      { ...fixture, urls: "not-an-array" },
+      { ...fixture, paths: {} },
+      { ...fixture, unexpected: "field" }
+    ]) {
+      const { client } = makeClient(async () => jsonResponse(invalid));
+      const error = await rejectionOf(client.getInfo());
+      expect(error.code).toBe("PROTOCOL");
+      expect(error.message).toMatch(/contract/i);
+    }
+  });
+
+  it("rejects unsupported OpenCode versions including v1 and arbitrary future v2 versions", async () => {
+    const fixture = loadFixture<Record<string, unknown>>("responses/server-info.json");
+    for (const version of ["1.0.0", "2.6.6", "2.6.8", "2.7.0", "3.0.0"]) {
+      const { client } = makeClient(async () => jsonResponse({ ...fixture, version }));
+      const error = await rejectionOf(client.getInfo());
+      expect(error.code, version).toBe("UNSUPPORTED");
+      expect(error.retryable).toBe(false);
+      expect(error.message).toContain("2.6.7");
+    }
+  });
+
+  it("keeps the request deadline active until the complete response body is read", async () => {
+    const target = await withHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"version":');
+      setTimeout(() => {
+        if (!res.writableEnded) res.end('"2.6.7"}');
+      }, 400);
+    });
+    try {
+      const client = new OpencodeClient({
+        baseUrl: target.url,
+        username: "u",
+        password: "p",
+        timeoutMs: 80,
+        maxResponseBytes: 1024
+      }) as unknown as TestClient;
+      const timedOut = await rejectionOf(client.getInfo());
+      expect(timedOut.code).toBe("TIMEOUT_OR_UNKNOWN");
+      expect(timedOut.retryable).toBe(true);
+      expect(timedOut.message).toMatch(/timed out/i);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("rejects an oversized backend response while streaming", async () => {
+    let chunksWritten = 0;
+    const target = await withHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      const chunk = Buffer.alloc(4 * 1024, "x");
+      const send = (): void => {
+        if (res.destroyed) return;
+        if (chunksWritten >= 256) {
+          res.end();
+          return;
+        }
+        chunksWritten += 1;
+        res.write(chunk);
+        setTimeout(send, 1);
+      };
+      send();
+    });
+    try {
+      const client = new OpencodeClient({
+        baseUrl: target.url,
+        username: "u",
+        password: "p",
+        timeoutMs: 5_000,
+        maxResponseBytes: 8 * 1024
+      }) as unknown as TestClient;
+      const error = await rejectionOf(client.getInfo());
+      expect(error.code).toBe("PROTOCOL");
+      expect(error.retryable).toBe(false);
+      expect(error.message).toMatch(/size limit/i);
+      expect(chunksWritten).toBeLessThan(256);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("reports an unavailable backend safely and recovers on a later request", async () => {
+    const fixture = loadFixture<Record<string, unknown>>("responses/server-info.json");
+    let calls = 0;
+    const { client } = makeClient(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new TypeError("connect ECONNREFUSED fixture-backend-password SENTINEL");
+      }
+      return jsonResponse(fixture);
+    });
+
+    const unavailable = await rejectionOf(client.getInfo());
+    expect(unavailable.code).toBe("UPSTREAM_UNAVAILABLE");
+    expect(unavailable.retryable).toBe(true);
+    expect(unavailable.message).toMatch(/unavailable/i);
+    expect(unavailable.message).not.toContain("fixture-backend-password");
+    expect(unavailable.message).not.toContain("SENTINEL");
+    expect(unavailable.message).not.toContain("ECONNREFUSED");
+
+    const recovered = await client.getInfo();
+    expect(recovered.version).toBe("2.6.7");
+    expect(calls).toBe(2);
   });
 });

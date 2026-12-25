@@ -3,7 +3,7 @@ import process from "node:process";
 import { initConfig } from "./config/bootstrap.js";
 import { formatUserError, UserError } from "./errors.js";
 import { loadConfig, parseCliOptions, type GatewayConfig } from "./config/gateway.js";
-import { fetchWithTimeout } from "./server/fetch.js";
+import { OpencodeClient, OpencodeClientError } from "./opencode/client.js";
 import { createRuntime, startHttpServer } from "./server/http.js";
 
 const CONFIG_OPTIONS = new Set([
@@ -40,48 +40,23 @@ route externally. Legacy service commands return an unsupported error.
 }
 
 async function probeBackend(config: GatewayConfig): Promise<string> {
-  const basic = Buffer.from(
-    `${config.opencode.username}:${config.opencode.password}`,
-    "utf8"
-  ).toString("base64");
-  let response: Response;
+  const client = new OpencodeClient({
+    baseUrl: config.opencode.baseUrl,
+    username: config.opencode.username,
+    password: config.opencode.password
+  });
   try {
-    response = await fetchWithTimeout(
-      `${config.opencode.baseUrl.replace(/\/$/, "")}/api/info`,
-      {
-        method: "GET",
-        headers: { Accept: "application/json", Authorization: `Basic ${basic}` }
-      },
-      15_000,
-      128 * 1024
-    );
+    const info = await client.getInfo();
+    return info.version;
   } catch (error) {
-    const detail =
-      error instanceof UserError ? error.message : "backend request failed";
-    throw new UserError(`Backend ${config.opencode.baseUrl} is unavailable: ${detail}`);
+    if (error instanceof OpencodeClientError) {
+      if (error.code === "UNSUPPORTED") {
+        throw new UserError(`Backend ${config.opencode.baseUrl} is not supported: ${error.message}`);
+      }
+      throw new UserError(`Backend ${config.opencode.baseUrl} is unavailable: ${error.message}`);
+    }
+    throw new UserError(`Backend ${config.opencode.baseUrl} is unavailable: backend request failed`);
   }
-  if (!response.ok) {
-    throw new UserError(`Backend health check failed: HTTP ${response.status}`);
-  }
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
-    throw new UserError("Backend health check returned a non-JSON response; expected OpenCode v2 API");
-  }
-  const text = await response.text();
-  let info: unknown;
-  try {
-    info = JSON.parse(text);
-  } catch {
-    throw new UserError("Backend health response is not valid JSON");
-  }
-  const version =
-    typeof info === "object" && info !== null && "version" in info
-      ? (info as { version?: unknown }).version
-      : undefined;
-  if (typeof version !== "string" || version.length === 0) {
-    throw new UserError("Backend health response is missing OpenCode version");
-  }
-  return version;
 }
 
 function printDoctorReport(config: GatewayConfig, backendVersion: string): void {

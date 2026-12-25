@@ -29,34 +29,6 @@ export type BridgeSession = {
   updatedAt: string;
 };
 
-export type OpencodeMessagePart = {
-  id?: string;
-  type?: string;
-  text?: string;
-  [key: string]: unknown;
-};
-
-export type OpencodeMessage = {
-  info: Record<string, unknown>;
-  parts: OpencodeMessagePart[];
-};
-
-export type OpencodeSession = Record<string, unknown> & {
-  id?: string;
-  title?: string;
-};
-
-export type OpencodeDiff = Record<string, unknown> & {
-  path?: string;
-  oldPath?: string;
-  newPath?: string;
-  status?: string;
-  diff?: string;
-  patch?: string;
-};
-
-export type OpencodeStatus = Record<string, unknown>;
-
 export type ToolResult<T extends JsonValue = JsonValue> = {
   isError?: boolean;
   structuredContent: T;

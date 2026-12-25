@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { GatewayConfig } from "../config/gateway.js";
+import { OpencodeClient, OpencodeClientError } from "../opencode/client.js";
 import { ProjectRegistry } from "../security/projects.js";
 import { safeTool } from "./results.js";
 import { omitExperimentalToolExecution } from "./sdk-compat.js";
@@ -8,6 +9,33 @@ export type RegisterContext = {
   config: GatewayConfig;
   registry: ProjectRegistry;
 };
+
+type BackendHealth = {
+  available: boolean;
+  compatible: boolean;
+  version?: string;
+  errorCode?: string;
+};
+
+async function probeBackendHealth(config: GatewayConfig): Promise<BackendHealth> {
+  const client = new OpencodeClient({
+    baseUrl: config.opencode.baseUrl,
+    username: config.opencode.username,
+    password: config.opencode.password
+  });
+  try {
+    const info = await client.getInfo();
+    return { available: true, compatible: true, version: info.version };
+  } catch (error) {
+    if (error instanceof OpencodeClientError) {
+      if (error.code === "UNSUPPORTED") {
+        return { available: true, compatible: false, errorCode: error.code };
+      }
+      return { available: false, compatible: false, errorCode: error.code };
+    }
+    return { available: false, compatible: false, errorCode: "UPSTREAM_UNAVAILABLE" };
+  }
+}
 
 export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
   const server = new McpServer(
@@ -20,19 +48,25 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Bridge health",
       description:
-        "Report safe local Gateway readiness and available capabilities. Backend OpenCode checks are not part of this stage.",
+        "Report safe local Gateway readiness, OpenCode v2 compatibility and available capabilities.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
     async () =>
-      safeTool(async () => ({
-        ok: true,
-        gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
-        authMode: ctx.config.auth?.mode ?? "bearer",
-        backend: { verified: false },
-        capabilities: ["project_registry"],
-        projectCount: ctx.registry.list().length
-      }))
+      safeTool(async () => {
+        const backend = await probeBackendHealth(ctx.config);
+        return {
+          ok: true,
+          gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
+          authMode: ctx.config.auth?.mode ?? "bearer",
+          backend,
+          capabilities: [
+            "project_registry",
+            ...(backend.compatible ? ["opencode_v2_info"] : [])
+          ],
+          projectCount: ctx.registry.list().length
+        };
+      })
   );
 
   server.registerTool(

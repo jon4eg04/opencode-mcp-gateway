@@ -1,6 +1,6 @@
 # Этап 1: дизайн конфигурации, доступа, MCP-транспорта и Server Instructions
 
-Статус: **реализовано в рамках этапа 1** на ветке `v2/windows` по согласованным SPEC/PLAN и поправкам руководителя (owner identity allowlist, проверяемые Windows ACL, OAuth 2.1 Resource Server, Bearer для интеграционных тестов, `jose` 6.3.1). Документ фиксирует контракты этапа 1; этап 2 не начат.
+Статус: **реализовано в рамках этапа 1** на ветке `v2/windows` по согласованным SPEC/PLAN и поправкам руководителя (owner identity allowlist, проверяемые Windows ACL, OAuth 2.1 Resource Server, Bearer для интеграционных тестов, `jose` 6.3.1). Документ фиксирует контракты этапа 1; этап 2 описан в [STAGE-2-REPORT.md](STAGE-2-REPORT.md).
 
 ## 1. Границы этапа 1
 

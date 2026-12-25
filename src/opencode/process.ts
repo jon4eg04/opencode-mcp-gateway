@@ -111,8 +111,8 @@ export class OpencodeProcessManager {
   private async isHealthy(managed: ManagedOpencode): Promise<boolean> {
     try {
       const client = this.clientFor(managed);
-      const result = await client.health();
-      return result.healthy === true;
+      const info = await client.getInfo();
+      return info.version.length > 0;
     } catch {
       return false;
     }
