@@ -359,7 +359,8 @@ export function rawHttpRequest(
         port,
         method: options.method ?? "GET",
         path: options.path ?? "/",
-        headers: options.headers
+        headers: options.headers,
+        agent: false
       },
       (res) => {
         const chunks: Buffer[] = [];

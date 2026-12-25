@@ -443,6 +443,7 @@ describe("stage 1 MCP transport and auth", () => {
           port: server.port,
           path: "/mcp",
           method: "POST",
+          agent: false,
           headers: {
             authorization: `Bearer ${VALID_TOKEN}`,
             "content-type": "application/json",
