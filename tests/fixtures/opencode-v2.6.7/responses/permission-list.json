@@ -1,0 +1,13 @@
+{
+  "data": [
+    {
+      "id": "per_fixture_request",
+      "sessionID": "ses_fixture_created",
+      "action": "shell",
+      "resources": [
+        "echo fixture"
+      ],
+      "message": "Fixture permission request"
+    }
+  ]
+}

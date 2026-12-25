@@ -1,0 +1,16 @@
+{
+  "data": [
+    {
+      "id": "msg_fixture_queued",
+      "sessionID": "ses_fixture_created",
+      "time": {
+        "created": 1700000002500
+      },
+      "type": "user",
+      "payload": {
+        "text": "Queued fixture prompt"
+      },
+      "delivery": "queue"
+    }
+  ]
+}

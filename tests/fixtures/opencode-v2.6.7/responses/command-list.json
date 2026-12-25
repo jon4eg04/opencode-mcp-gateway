@@ -1,0 +1,11 @@
+{
+  "location": {
+    "directory": "/workspace/example-project"
+  },
+  "data": [
+    {
+      "name": "example-command",
+      "description": "Fixture command"
+    }
+  ]
+}

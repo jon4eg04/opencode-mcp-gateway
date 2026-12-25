@@ -1,0 +1,17 @@
+{
+  "data": [
+    {
+      "id": "frm_fixture_request",
+      "sessionID": "ses_fixture_created",
+      "title": "Fixture form",
+      "fields": [
+        {
+          "key": "answer",
+          "title": "Answer",
+          "required": true,
+          "type": "string"
+        }
+      ]
+    }
+  ]
+}

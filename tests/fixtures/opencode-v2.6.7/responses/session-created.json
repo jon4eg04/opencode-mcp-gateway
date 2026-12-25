@@ -1,0 +1,37 @@
+{
+  "data": {
+    "id": "ses_fixture_created",
+    "projectID": "prj_fixture",
+    "cost": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "time": {
+      "created": 1700000000000,
+      "updated": 1700000001000
+    },
+    "title": "Fixture session",
+    "agent": "build",
+    "model": {
+      "id": "fixture-model",
+      "providerID": "fixture-provider",
+      "variant": "default"
+    },
+    "permissions": [
+      {
+        "action": "*",
+        "resource": "*",
+        "effect": "ask"
+      }
+    ],
+    "location": {
+      "directory": "/workspace/example-project"
+    }
+  }
+}

@@ -5,6 +5,8 @@ import type { BridgeConfig } from "../src/types.js";
 const config: BridgeConfig = {
   host: "127.0.0.1",
   port: 8787,
+  autoPort: true,
+  allowedHosts: ["127.0.0.1", "localhost"],
   allowedRoots: ["/tmp/repos"],
   bridgeToken: "abc123",
   opencodeBin: "opencode",
@@ -13,6 +15,7 @@ const config: BridgeConfig = {
   opencodeUsername: "opencode",
   stateDir: "/tmp/state",
   tunnel: "cloudflare",
+  tailscaleBin: "tailscale",
   cloudflaredBin: "cloudflared"
 };
 

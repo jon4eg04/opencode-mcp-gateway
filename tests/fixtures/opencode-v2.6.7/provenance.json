@@ -1,0 +1,181 @@
+{
+  "source": {
+    "repository": "https://github.com/anomalyco/opencode",
+    "tag": "v2.6.7",
+    "path": "packages/protocol/openapi.json",
+    "url": "https://raw.githubusercontent.com/anomalyco/opencode/v2.6.7/packages/protocol/openapi.json",
+    "openapi": "3.1.0",
+    "bytes": 1126406,
+    "sha256": "F0D02AB75D577579AF5A3311CA7770DF27B24939174509D291845501AF306856"
+  },
+  "subset": {
+    "path": "openapi-subset.json",
+    "bytes": 198781,
+    "sha256": "ECEF454B03726361650308760B2E40637C57478E8B3DFD725A4168E6530F93AE",
+    "paths": 30,
+    "operations": 31,
+    "schemas": 154
+  },
+  "selectedOperations": [
+    {
+      "method": "GET",
+      "path": "/api/info",
+      "operationId": "server.info"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session",
+      "operationId": "session.list"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "operationId": "session.create"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/active",
+      "operationId": "session.active"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}",
+      "operationId": "session.get"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/{sessionID}/prompt",
+      "operationId": "session.prompt"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/message",
+      "operationId": "session.message.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/message/{messageID}",
+      "operationId": "session.message.get"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/{sessionID}/interrupt",
+      "operationId": "session.interrupt"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/diff",
+      "operationId": "session.diff"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/{sessionID}/model",
+      "operationId": "session.switchModel"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/{sessionID}/agent",
+      "operationId": "session.switchAgent"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/inbox",
+      "operationId": "session.inbox.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/permission",
+      "operationId": "session.permission.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/permission/{requestID}",
+      "operationId": "session.permission.get"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/{sessionID}/permission/{requestID}/reply",
+      "operationId": "session.permission.reply"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/form",
+      "operationId": "session.form.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/{sessionID}/form/{formID}",
+      "operationId": "session.form.get"
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/{sessionID}/form/{formID}/reply",
+      "operationId": "session.form.reply"
+    },
+    {
+      "method": "GET",
+      "path": "/api/model",
+      "operationId": "model.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/model/default",
+      "operationId": "model.default"
+    },
+    {
+      "method": "GET",
+      "path": "/api/agent",
+      "operationId": "agent.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/command",
+      "operationId": "command.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/provider",
+      "operationId": "provider.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/provider/{providerID}",
+      "operationId": "provider.get"
+    },
+    {
+      "method": "GET",
+      "path": "/api/fs/list",
+      "operationId": "fs.list"
+    },
+    {
+      "method": "GET",
+      "path": "/api/fs/find",
+      "operationId": "fs.find"
+    },
+    {
+      "method": "GET",
+      "path": "/api/fs/read/*",
+      "operationId": "fs.read"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vcs",
+      "operationId": "vcs.get"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vcs/status",
+      "operationId": "vcs.status"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vcs/diff",
+      "operationId": "vcs.diff"
+    }
+  ],
+  "notes": [
+    "The full upstream document is not vendored; only selected R1 operations and their transitive schemas are stored.",
+    "Fixtures are anonymized synthetic examples and are not captured from a user's machine or OpenCode database.",
+    "Out-of-scope mutating or legacy operations are intentionally excluded from this subset."
+  ]
+}

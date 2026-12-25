@@ -1,0 +1,12 @@
+{
+  "location": {
+    "directory": "/workspace/example-project"
+  },
+  "data": {
+    "provider": "git",
+    "branch": {
+      "current": "main",
+      "default": "main"
+    }
+  }
+}

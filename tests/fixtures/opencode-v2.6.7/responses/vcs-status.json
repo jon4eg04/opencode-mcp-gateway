@@ -1,0 +1,13 @@
+{
+  "location": {
+    "directory": "/workspace/example-project"
+  },
+  "data": [
+    {
+      "file": "src/example.ts",
+      "additions": 1,
+      "deletions": 1,
+      "status": "modified"
+    }
+  ]
+}

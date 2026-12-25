@@ -1,0 +1,5 @@
+{
+  "_tag": "SessionBusyError",
+  "sessionID": "ses_fixture_created",
+  "message": "Session is busy"
+}

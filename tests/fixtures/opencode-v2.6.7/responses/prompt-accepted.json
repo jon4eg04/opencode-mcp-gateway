@@ -1,0 +1,14 @@
+{
+  "data": {
+    "id": "msg_fixture_user",
+    "sessionID": "ses_fixture_created",
+    "time": {
+      "created": 1700000002000
+    },
+    "type": "user",
+    "payload": {
+      "text": "Reply with exactly: FIXTURE OK"
+    },
+    "delivery": "queue"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "version": "2.6.7",
+  "pid": 12345,
+  "hostname": "fixture-host",
+  "urls": [
+    "http://127.0.0.1:4096"
+  ],
+  "paths": {
+    "tmp": "/workspace/.tmp"
+  },
+  "capabilities": {
+    "persistentPty": false
+  }
+}

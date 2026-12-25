@@ -1,0 +1,15 @@
+{
+  "location": {
+    "directory": "/workspace/example-project"
+  },
+  "data": [
+    {
+      "path": "src/example.ts",
+      "type": "file"
+    },
+    {
+      "path": "src",
+      "type": "directory"
+    }
+  ]
+}

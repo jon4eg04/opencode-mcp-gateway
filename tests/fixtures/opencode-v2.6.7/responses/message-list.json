@@ -1,0 +1,37 @@
+{
+  "data": [
+    {
+      "id": "msg_fixture_user",
+      "time": {
+        "created": 1700000002000
+      },
+      "text": "Reply with exactly: FIXTURE OK",
+      "type": "user"
+    },
+    {
+      "id": "msg_fixture_assistant",
+      "time": {
+        "created": 1700000003000,
+        "completed": 1700000004000
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "fixture-model",
+        "providerID": "fixture-provider",
+        "variant": "default"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "FIXTURE OK"
+        }
+      ],
+      "finish": "stop"
+    }
+  ],
+  "cursor": {
+    "previous": null,
+    "next": null
+  }
+}
