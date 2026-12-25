@@ -438,7 +438,7 @@ export type WindowsAcl = {
 export async function readWindowsAcl(path: string): Promise<WindowsAcl> {
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    "$a = Get-Acl -LiteralPath $env:ACL_PROBE_PATH",
+    "$a = [System.IO.File]::GetAccessControl($env:ACL_PROBE_PATH)",
     "$rules = @($a.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
     "[pscustomobject]@{ protected = $a.AreAccessRulesProtected; ownerSid = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
   ].join("; ");

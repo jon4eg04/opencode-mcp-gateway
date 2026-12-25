@@ -70,7 +70,7 @@ function defaultWindowsAclOps(): WindowsAclOps {
     readEffectiveAcl: async (filePath) => {
       const script = [
         "$ErrorActionPreference = 'Stop'",
-        "$acl = Get-Acl -LiteralPath $env:ACL_PROBE_PATH",
+        "$acl = [System.IO.File]::GetAccessControl($env:ACL_PROBE_PATH)",
         "$rules = @($acl.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
         "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
       ].join("; ");
@@ -233,7 +233,7 @@ function currentUserSidSync(): string {
 function readEffectiveAclSync(filePath: string): WindowsAcl {
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    "$acl = Get-Acl -LiteralPath $env:ACL_PROBE_PATH",
+    "$acl = [System.IO.File]::GetAccessControl($env:ACL_PROBE_PATH)",
     "$rules = @($acl.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
     "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
   ].join("; ");
