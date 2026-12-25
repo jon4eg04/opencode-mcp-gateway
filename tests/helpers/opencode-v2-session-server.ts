@@ -12,7 +12,7 @@ export type BackendSession = {
     reasoning: number;
     cache: { read: number; write: number };
   };
-  time: { created: number; updated: number; archived?: number };
+  time: { created: number; updated: number; archived?: number; idle?: number };
   title?: string;
   agent?: string;
   model?: { id: string; providerID: string; variant?: string };
@@ -31,6 +31,29 @@ export type LocationSwitchEvent = {
   metadata?: Record<string, unknown>;
 };
 
+export type BackendInboxUserItem = {
+  id: string;
+  sessionID: string;
+  time: { created: number };
+  type: "user";
+  payload: { text: string };
+  delivery: "steer" | "queue";
+};
+
+export type BackendMessage = Record<string, any> & {
+  id: string;
+  type: string;
+  time: { created: number } & Record<string, unknown>;
+};
+
+export type BackendUserRecord = {
+  id: string;
+  sessionId: string;
+  text: string;
+  delivery: "steer" | "queue";
+  createdAt: number;
+};
+
 export type RecordedBackendRequest = {
   method: string;
   pathname: string;
@@ -45,6 +68,14 @@ type NativeCursorState = {
   limit: number;
 };
 
+type MessageCursorState = {
+  sessionId: string;
+  type: string | undefined;
+  order: "asc" | "desc";
+  limit: number;
+  offset: number;
+};
+
 type Behavior = {
   failBeforeCreateStatus?: number;
   commitThenFailStatus?: number;
@@ -55,6 +86,10 @@ type Behavior = {
   infoVersion?: string;
   failInfoStatus?: number;
   messageDelayMs?: number;
+  failPromptStatus?: number;
+  commitThenFailPromptStatus?: number;
+  promptDelayMs?: number;
+  failInterruptStatus?: number;
 };
 
 export type SessionBackendOptions = {
@@ -62,18 +97,50 @@ export type SessionBackendOptions = {
   behavior?: Behavior;
 };
 
+export type CompleteTurnOptions = {
+  assistantText?: string;
+  assistantParts?: unknown[];
+  assistantId?: string;
+  idleId?: string;
+  outcome?: "succeeded" | "failed" | "interrupted";
+  keepActive?: boolean;
+};
+
 export type SessionBackend = {
   url: string;
   sessions: BackendSession[];
   locationSwitches: Map<string, LocationSwitchEvent[]>;
+  historyMessages: Map<string, BackendMessage[]>;
+  inboxItems: Map<string, BackendInboxUserItem[]>;
+  activeSessions: Set<string>;
+  permissions: Map<string, unknown[]>;
+  forms: Map<string, unknown[]>;
   requests: RecordedBackendRequest[];
   behavior: Behavior;
   seedSession: (session: Partial<BackendSession> & { id: string; directory: string }) => BackendSession;
   seedLocationSwitches: (sessionId: string, events: LocationSwitchEvent[]) => void;
+  seedHistoryMessage: (sessionId: string, message: BackendMessage) => void;
+  seedInboxItem: (sessionId: string, item: BackendInboxUserItem) => void;
+  seedPermission: (sessionId: string, item?: Record<string, unknown>) => void;
+  seedForm: (sessionId: string, item?: Record<string, unknown>) => void;
+  deliverUserMessage: (sessionId: string, messageId: string) => BackendMessage | null;
+  completeTurn: (
+    sessionId: string,
+    options?: CompleteTurnOptions
+  ) => { assistantMessageId: string | null; idleMessageId: string | null };
   close: () => Promise<void>;
 };
 
 const BASE_SESSION = loadFixture<{ data: BackendSession }>("responses/session.json").data;
+const PERMISSION_FIXTURE = loadFixture<{ data: Array<Record<string, unknown>> }>(
+  "responses/permission-list.json"
+).data[0]!;
+const FORM_FIXTURE = loadFixture<{ data: Array<Record<string, unknown>> }>(
+  "responses/form-list.json"
+).data[0]!;
+const ASSISTANT_FIXTURE = loadFixture<{ data: Array<Record<string, any>> }>(
+  "responses/message-list.json"
+).data.find((message) => message.type === "assistant")!;
 
 export function makeSession(
   options: Partial<BackendSession> & { id: string; directory: string }
@@ -110,11 +177,24 @@ export async function startSessionBackend(
   const requests: RecordedBackendRequest[] = [];
   const sessions: BackendSession[] = [];
   const locationSwitches = new Map<string, LocationSwitchEvent[]>();
+  const historyMessages = new Map<string, BackendMessage[]>();
+  const inboxItems = new Map<string, BackendInboxUserItem[]>();
+  const activeSessions = new Set<string>();
+  const permissions = new Map<string, unknown[]>();
+  const forms = new Map<string, unknown[]>();
+  const userRecords = new Map<string, BackendUserRecord>();
   const nativeCursors = new Map<string, NativeCursorState>();
+  const messageCursors = new Map<string, MessageCursorState>();
   const behavior: Behavior = { ...(options.behavior ?? {}) };
   let clock = 1_700_000_000_000;
   let switchCounter = 0;
   let cursorCounter = 0;
+  let messageCounter = 0;
+
+  const nextClock = (): number => {
+    clock += 1000;
+    return clock;
+  };
 
   const seedSession = (
     input: Partial<BackendSession> & { id: string; directory: string }
@@ -135,6 +215,76 @@ export async function startSessionBackend(
       .filter((session) => session.location.directory === directory)
       .filter((session) => !search || (session.title ?? "").toLowerCase().includes(lower))
       .sort((a, b) => b.time.created - a.time.created);
+  };
+
+  const deliverUserMessage = (sessionId: string, messageId: string): BackendMessage | null => {
+    const inbox = inboxItems.get(sessionId) ?? [];
+    const index = inbox.findIndex((item) => item.id === messageId);
+    const item = index >= 0 ? inbox[index] : undefined;
+    const record = userRecords.get(messageId);
+    if (index >= 0) inbox.splice(index, 1);
+    const existing = (historyMessages.get(sessionId) ?? []).find(
+      (message) => message.id === messageId
+    );
+    if (existing) return existing;
+    const text = record?.text ?? item?.payload.text;
+    if (typeof text !== "string") return null;
+    const history = historyMessages.get(sessionId) ?? [];
+    const message: BackendMessage = {
+      id: messageId,
+      time: { created: record?.createdAt ?? item?.time.created ?? nextClock() },
+      text,
+      type: "user"
+    };
+    history.push(message);
+    historyMessages.set(sessionId, history);
+    return message;
+  };
+
+  const completeTurn = (
+    sessionId: string,
+    completeOptions: CompleteTurnOptions = {}
+  ): { assistantMessageId: string | null; idleMessageId: string | null } => {
+    let assistantMessageId: string | null = null;
+    let idleMessageId: string | null = null;
+    const history = historyMessages.get(sessionId) ?? [];
+    if (
+      completeOptions.assistantText !== undefined ||
+      completeOptions.assistantParts !== undefined
+    ) {
+      assistantMessageId =
+        completeOptions.assistantId ?? `msg_assistant_fixture_${(messageCounter += 1)}`;
+      const assistant: BackendMessage = structuredClone(
+        ASSISTANT_FIXTURE
+      ) as BackendMessage;
+      assistant.id = assistantMessageId;
+      assistant.time = { created: nextClock(), completed: clock + 10 };
+      assistant.content = completeOptions.assistantParts ?? [
+        { type: "text", text: completeOptions.assistantText ?? "" }
+      ];
+      history.push(assistant);
+    }
+    if (completeOptions.outcome !== undefined) {
+      idleMessageId = completeOptions.idleId ?? `msg_idle_fixture_${(messageCounter += 1)}`;
+      history.push({
+        id: idleMessageId,
+        time: { created: nextClock() },
+        type: "idle",
+        outcome: completeOptions.outcome
+      });
+    }
+    historyMessages.set(sessionId, history);
+    const session = sessions.find((item) => item.id === sessionId);
+    if (session) {
+      session.time = {
+        ...session.time,
+        updated: clock,
+        idle: completeOptions.outcome ? clock : session.time.idle
+      };
+      if (completeOptions.outcome) session.outcome = completeOptions.outcome;
+    }
+    if (!completeOptions.keepActive) activeSessions.delete(sessionId);
+    return { assistantMessageId, idleMessageId };
   };
 
   const server = createServer(async (req, res) => {
@@ -165,7 +315,10 @@ export async function startSessionBackend(
         return;
       }
       const info = loadFixture<Record<string, unknown>>("responses/server-info.json");
-      sendJson(res, 200, { ...info, ...(behavior.infoVersion ? { version: behavior.infoVersion } : {}) });
+      sendJson(res, 200, {
+        ...info,
+        ...(behavior.infoVersion ? { version: behavior.infoVersion } : {})
+      });
       return;
     }
 
@@ -179,6 +332,7 @@ export async function startSessionBackend(
         title?: unknown;
         location?: { directory?: unknown };
         metadata?: unknown;
+        permissions?: unknown;
       };
       const id = typeof payload.id === "string" ? payload.id : `ses_${randomBytes(8).toString("hex")}`;
       let session = sessions.find((item) => item.id === id);
@@ -195,6 +349,15 @@ export async function startSessionBackend(
             payload.metadata && typeof payload.metadata === "object"
               ? (payload.metadata as Record<string, unknown>)
               : {},
+          ...(Array.isArray(payload.permissions)
+            ? {
+                permissions: payload.permissions as Array<{
+                  action: string;
+                  resource: string;
+                  effect: string;
+                }>
+              }
+            : {}),
           time: { created: clock, updated: clock + 100 }
         });
         sessions.push(session);
@@ -263,6 +426,15 @@ export async function startSessionBackend(
       return;
     }
 
+    if (method === "GET" && pathname === "/api/session/active") {
+      sendJson(res, 200, {
+        data: Object.fromEntries(
+          [...activeSessions].map((sessionId) => [sessionId, { type: "running" }])
+        )
+      });
+      return;
+    }
+
     const sessionGet = pathname.match(/^\/api\/session\/([^/]+)$/);
     if (method === "GET" && sessionGet) {
       const sessionId = decodeURIComponent(sessionGet[1] ?? "");
@@ -272,6 +444,124 @@ export async function startSessionBackend(
         return;
       }
       sendJson(res, 200, { data: structuredClone(session) });
+      return;
+    }
+
+    const promptRoute = pathname.match(/^\/api\/session\/([^/]+)\/prompt$/);
+    if (method === "POST" && promptRoute) {
+      if (behavior.promptDelayMs && behavior.promptDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, behavior.promptDelayMs));
+      }
+      if (behavior.failPromptStatus) {
+        sendJson(res, behavior.failPromptStatus, { error: "prompt_failed" });
+        return;
+      }
+      const sessionId = decodeURIComponent(promptRoute[1] ?? "");
+      if (!sessions.some((item) => item.id === sessionId)) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      const payload = (body ?? {}) as {
+        id?: unknown;
+        text?: unknown;
+        delivery?: unknown;
+      };
+      const id =
+        typeof payload.id === "string" ? payload.id : `msg_${randomBytes(6).toString("hex")}`;
+      const delivery = payload.delivery === "steer" ? "steer" : payload.delivery === "queue" ? "queue" : "steer";
+      const text = typeof payload.text === "string" ? payload.text : "";
+      const existing = userRecords.get(id);
+      if (existing) {
+        if (existing.sessionId !== sessionId) {
+          sendJson(res, 409, { error: "conflict" });
+          return;
+        }
+        sendJson(res, 200, {
+          data: {
+            id,
+            sessionID: sessionId,
+            time: { created: existing.createdAt },
+            type: "user",
+            payload: { text: existing.text },
+            delivery: existing.delivery
+          }
+        });
+        return;
+      }
+      const createdAt = nextClock();
+      const record: BackendUserRecord = {
+        id,
+        sessionId,
+        text,
+        delivery,
+        createdAt
+      };
+      userRecords.set(id, record);
+      const item: BackendInboxUserItem = {
+        id,
+        sessionID: sessionId,
+        time: { created: createdAt },
+        type: "user",
+        payload: { text },
+        delivery
+      };
+      const inbox = inboxItems.get(sessionId) ?? [];
+      inbox.push(item);
+      inboxItems.set(sessionId, inbox);
+      if (behavior.commitThenFailPromptStatus) {
+        sendJson(res, behavior.commitThenFailPromptStatus, { error: "prompt_uncertain" });
+        return;
+      }
+      sendJson(res, 200, { data: structuredClone(item) });
+      return;
+    }
+
+    const interruptRoute = pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/);
+    if (method === "POST" && interruptRoute) {
+      if (behavior.failInterruptStatus) {
+        sendJson(res, behavior.failInterruptStatus, { error: "interrupt_failed" });
+        return;
+      }
+      const sessionId = decodeURIComponent(interruptRoute[1] ?? "");
+      if (!sessions.some((item) => item.id === sessionId)) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      const wasActive = activeSessions.delete(sessionId);
+      sendJson(res, 200, { interrupted: wasActive });
+      return;
+    }
+
+    const inboxRoute = pathname.match(/^\/api\/session\/([^/]+)\/inbox$/);
+    if (method === "GET" && inboxRoute) {
+      const sessionId = decodeURIComponent(inboxRoute[1] ?? "");
+      if (!sessions.some((item) => item.id === sessionId)) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      sendJson(res, 200, { data: structuredClone(inboxItems.get(sessionId) ?? []) });
+      return;
+    }
+
+    const permissionRoute = pathname.match(/^\/api\/session\/([^/]+)\/permission$/);
+    if (method === "GET" && permissionRoute) {
+      const sessionId = decodeURIComponent(permissionRoute[1] ?? "");
+      if (!sessions.some((item) => item.id === sessionId)) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      sendJson(res, 200, { data: structuredClone(permissions.get(sessionId) ?? []) });
+      return;
+    }
+
+    const formRoute = pathname.match(/^\/api\/session\/([^/]+)\/form$/);
+    if (method === "GET" && formRoute) {
+      const sessionId = decodeURIComponent(formRoute[1] ?? "");
+      if (!sessions.some((item) => item.id === sessionId)) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      sendJson(res, 200, { data: structuredClone(forms.get(sessionId) ?? []) });
       return;
     }
 
@@ -285,16 +575,65 @@ export async function startSessionBackend(
         sendJson(res, 404, { error: "session_not_found" });
         return;
       }
-      const events = locationSwitches.get(sessionId) ?? [];
-      const limit = Math.max(1, Math.min(50, Number(query.limit ?? "50") || 50));
-      const offset = query.cursor ? Number(query.cursor.replace(/^native_cursor_/, "")) || 0 : 0;
-      const page = structuredClone(events.slice(offset, offset + limit));
+      if (query.type === "location-switched") {
+        const events = locationSwitches.get(sessionId) ?? [];
+        const limit = Math.max(1, Math.min(50, Number(query.limit ?? "50") || 50));
+        const offset = query.cursor ? Number(query.cursor.replace(/^native_cursor_/, "")) || 0 : 0;
+        const page = structuredClone(events.slice(offset, offset + limit));
+        let next: string | null = null;
+        if (offset + limit < events.length) {
+          cursorCounter += 1;
+          next = `native_cursor_${offset + limit}`;
+        }
+        sendJson(res, 200, { data: page, cursor: { previous: null, next } });
+        return;
+      }
+      let state: MessageCursorState;
+      if (query.cursor) {
+        const found = messageCursors.get(query.cursor);
+        if (!found || found.sessionId !== sessionId) {
+          sendJson(res, 400, { error: "invalid_cursor" });
+          return;
+        }
+        state = found;
+      } else {
+        state = {
+          sessionId,
+          type: query.type,
+          order: query.order === "asc" ? "asc" : "desc",
+          limit: Math.max(1, Math.min(50, Number(query.limit ?? "50") || 50)),
+          offset: 0
+        };
+      }
+      let rows = [...(historyMessages.get(sessionId) ?? [])];
+      if (state.type) rows = rows.filter((message) => message.type === state.type);
+      rows.sort((a, b) =>
+        state.order === "asc" ? a.time.created - b.time.created : b.time.created - a.time.created
+      );
+      const page = structuredClone(rows.slice(state.offset, state.offset + state.limit));
+      const nextOffset = state.offset + state.limit;
       let next: string | null = null;
-      if (offset + limit < events.length) {
+      if (nextOffset < rows.length) {
         cursorCounter += 1;
-        next = `native_cursor_${offset + limit}`;
+        next = `native_cursor_msg_${cursorCounter}`;
+        messageCursors.set(next, { ...state, offset: nextOffset });
       }
       sendJson(res, 200, { data: page, cursor: { previous: null, next } });
+      return;
+    }
+
+    const messageGet = pathname.match(/^\/api\/session\/([^/]+)\/message\/([^/]+)$/);
+    if (method === "GET" && messageGet) {
+      const sessionId = decodeURIComponent(messageGet[1] ?? "");
+      const messageId = decodeURIComponent(messageGet[2] ?? "");
+      const found = (historyMessages.get(sessionId) ?? []).find(
+        (message) => message.id === messageId
+      );
+      if (!found) {
+        sendJson(res, 404, { error: "message_not_found" });
+        return;
+      }
+      sendJson(res, 200, { data: structuredClone(found) });
       return;
     }
 
@@ -312,6 +651,11 @@ export async function startSessionBackend(
     url: `http://127.0.0.1:${port}`,
     sessions,
     locationSwitches,
+    historyMessages,
+    inboxItems,
+    activeSessions,
+    permissions,
+    forms,
     requests,
     behavior,
     seedSession,
@@ -321,6 +665,35 @@ export async function startSessionBackend(
         events.map((event) => ({ ...event, id: event.id || `msg_switch_${(switchCounter += 1)}` }))
       );
     },
+    seedHistoryMessage: (sessionId, message) => {
+      const history = historyMessages.get(sessionId) ?? [];
+      history.push(structuredClone(message));
+      historyMessages.set(sessionId, history);
+    },
+    seedInboxItem: (sessionId, item) => {
+      const inbox = inboxItems.get(sessionId) ?? [];
+      inbox.push(structuredClone(item));
+      inboxItems.set(sessionId, inbox);
+      userRecords.set(item.id, {
+        id: item.id,
+        sessionId,
+        text: item.payload.text,
+        delivery: item.delivery,
+        createdAt: item.time.created
+      });
+    },
+    seedPermission: (sessionId, item = {}) => {
+      const list = permissions.get(sessionId) ?? [];
+      list.push({ ...structuredClone(PERMISSION_FIXTURE), sessionID: sessionId, ...item });
+      permissions.set(sessionId, list);
+    },
+    seedForm: (sessionId, item = {}) => {
+      const list = forms.get(sessionId) ?? [];
+      list.push({ ...structuredClone(FORM_FIXTURE), sessionID: sessionId, ...item });
+      forms.set(sessionId, list);
+    },
+    deliverUserMessage,
+    completeTurn,
     close: async () => {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

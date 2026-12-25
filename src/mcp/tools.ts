@@ -140,6 +140,86 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     async (args) => safeTool(async () => await ctx.sessions.createSession(args))
   );
 
+  server.registerTool(
+    "opencode_send_message",
+    {
+      title: "Send async OpenCode message",
+      description:
+        "Accept a user message asynchronously in a scoped native OpenCode session. requestId is mandatory and maps deterministically to the native message ID; repeated compatible requests return the same acceptance, incompatible repeats are rejected. Sends explicit delivery=queue and resume=true, never steer; returns acceptance only, not the final answer. Rejects active, pending-inbox or uncertain sessions with BUSY and serializes writes per session.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
+        text: z.string().describe("Message text (1-16000 characters)"),
+        requestId: z.string().describe("Stable client request ID required for idempotency")
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.sendMessage(args))
+  );
+
+  server.registerTool(
+    "opencode_get_session_status",
+    {
+      title: "Get OpenCode session task status",
+      description:
+        "Report a scoped session/task state with evidence: queued, running, waiting_permission, needs_input, succeeded, failed, interrupted, idle or unknown. Success/failure is correlated to the supplied native messageId via the following idle marker, never a stale session outcome. Optional waitMs performs bounded polling within limits; it never waits for the whole task runtime.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
+      messageId: z.string().describe("Optional native message ID (msg...) to correlate").optional(),
+        waitMs: z.number().describe("Optional bounded polling duration in ms (0-5000)").optional()
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.getSessionStatus(args))
+  );
+
+  server.registerTool(
+    "opencode_get_messages",
+    {
+      title: "Get bounded OpenCode session history",
+      description:
+        "Return bounded, paginated visible user/assistant messages for a scoped native OpenCode session. Reasoning, tool payloads, metadata and raw upstream fields are never returned. Continuations are opaque handles bound to project, session, limit and filter; truncation and continuation are reported explicitly.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
+        limit: z.number().describe("Page size from 1 to 50 (default 20)").optional(),
+        cursor: z.string().describe("Opaque next/previous message cursor").optional(),
+        filter: z
+          .enum(["all", "user", "assistant"])
+          .describe("Visible message filter (default all)")
+          .optional()
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.getMessages(args))
+  );
+
+  server.registerTool(
+    "opencode_abort",
+    {
+      title: "Interrupt scoped OpenCode execution",
+      description:
+        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false. It is a separate control operation and is not blocked by the write guard; work in another process, including Desktop, is explicitly not affected.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)")
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false
+      }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.abortSession(args))
+  );
+
   omitExperimentalToolExecution(server);
   return server;
 }

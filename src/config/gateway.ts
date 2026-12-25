@@ -59,7 +59,8 @@ const projectSchema = z
   .object({
     id: z.string(),
     name: z.string(),
-    directory: z.string()
+    directory: z.string(),
+    allowedSessionIds: z.array(z.string()).optional()
   })
   .strict();
 

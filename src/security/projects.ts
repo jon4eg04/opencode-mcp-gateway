@@ -6,12 +6,14 @@ export type ProjectInput = {
   id: string;
   name: string;
   directory: string;
+  allowedSessionIds?: string[];
 };
 
 export type ProjectConfig = {
   id: string;
   name: string;
   directory: string;
+  allowedSessionIds?: string[];
 };
 
 export type ProjectSummary = {
@@ -91,7 +93,28 @@ export function validateProjects(inputs: ProjectInput[]): ProjectConfig[] {
     }
     seenIds.add(id);
     seenDirectories.set(key, id);
-    projects.push({ id, name, directory: canonical });
+    let allowedSessionIds: string[] | undefined;
+    if (input.allowedSessionIds !== undefined) {
+      if (
+        !Array.isArray(input.allowedSessionIds) ||
+        input.allowedSessionIds.some(
+          (sessionId) =>
+            typeof sessionId !== "string" ||
+            sessionId.length === 0 ||
+            sessionId.length > 128 ||
+            !/^ses[A-Za-z0-9._-]*$/.test(sessionId)
+        )
+      ) {
+        throw new UserError(`Project ${id} has an invalid allowedSessionIds entry`);
+      }
+      allowedSessionIds = [...new Set(input.allowedSessionIds)];
+    }
+    projects.push({
+      id,
+      name,
+      directory: canonical,
+      ...(allowedSessionIds ? { allowedSessionIds } : {})
+    });
   }
 
   return projects;

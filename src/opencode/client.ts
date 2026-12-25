@@ -223,6 +223,232 @@ const locationSwitchEnvelopeSchema = z
   })
   .strict();
 
+const messageIdSchema = z.string().regex(/^msg_/);
+const tokenUsageSchema = z
+  .object({
+    input: z.number(),
+    output: z.number(),
+    reasoning: z.number(),
+    cache: z.object({ read: z.number(), write: z.number() }).strict()
+  })
+  .strict();
+const inboxUserPayloadSchema = z
+  .object({
+    text: z.string(),
+    files: z.array(z.unknown()).optional(),
+    agents: z.array(z.unknown()).optional(),
+    skills: z.array(z.unknown()).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional()
+  })
+  .strict();
+const inboxUserSchema = z
+  .object({
+    id: messageIdSchema,
+    sessionID: sessionIdSchema,
+    time: z.object({ created: z.number() }).strict(),
+    type: z.literal("user"),
+    payload: inboxUserPayloadSchema,
+    delivery: z.enum(["steer", "queue"])
+  })
+  .strict();
+const promptEnvelopeSchema = z.object({ data: inboxUserSchema }).strict();
+const inboxOtherSchema = z
+  .object({
+    id: messageIdSchema,
+    sessionID: sessionIdSchema,
+    time: z.object({ created: z.number() }).passthrough(),
+    type: z.enum(["synthetic", "compaction", "move"])
+  })
+  .passthrough();
+const inboxEnvelopeSchema = z
+  .object({ data: z.array(z.union([inboxUserSchema, inboxOtherSchema])) })
+  .strict();
+
+const messageUserSchema = z
+  .object({
+    id: messageIdSchema,
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    time: z.object({ created: z.number() }).strict(),
+    text: z.string(),
+    files: z.array(z.unknown()).optional(),
+    agents: z.array(z.unknown()).optional(),
+    skills: z.array(z.unknown()).optional(),
+    type: z.literal("user")
+  })
+  .strict();
+const assistantTextPartSchema = z
+  .object({
+    type: z.literal("text"),
+    text: z.string(),
+    native: z.record(z.string(), z.unknown()).optional()
+  })
+  .strict();
+const assistantReasoningPartSchema = z
+  .object({
+    type: z.literal("reasoning"),
+    text: z.string(),
+    native: z.record(z.string(), z.unknown()).optional(),
+    time: z
+      .object({ created: z.number(), completed: z.number().optional() })
+      .strict()
+      .optional()
+  })
+  .strict();
+const assistantToolPartSchema = z
+  .object({
+    type: z.literal("tool"),
+    id: z.string(),
+    name: z.string(),
+    executed: z.boolean().optional(),
+    native: z.record(z.string(), z.unknown()).optional(),
+    state: z.unknown(),
+    time: z
+      .object({
+        created: z.number(),
+        ran: z.number().optional(),
+        completed: z.number().optional()
+      })
+      .strict()
+  })
+  .strict();
+const assistantMessageSchema = z
+  .object({
+    id: messageIdSchema,
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    time: z
+      .object({
+        created: z.number(),
+        firstToken: z.number().optional(),
+        streamed: z.number().optional(),
+        completed: z.number().optional()
+      })
+      .strict(),
+    type: z.literal("assistant"),
+    agent: z.string(),
+    model: modelRefSchema,
+    credentialID: z.string().optional(),
+    content: z.array(
+      z.union([
+        assistantTextPartSchema,
+        assistantReasoningPartSchema,
+        assistantToolPartSchema
+      ])
+    ),
+    snapshot: z
+      .object({
+        start: z.string().optional(),
+        end: z.string().optional(),
+        files: z.array(z.string()).optional()
+      })
+      .strict()
+      .optional(),
+    finish: z
+      .enum(["stop", "length", "tool-calls", "content-filter", "error", "unknown"])
+      .optional(),
+    rawFinish: z.string().optional(),
+    native: z.record(z.string(), z.unknown()).optional(),
+    cost: z.number().optional(),
+    tokens: tokenUsageSchema.optional(),
+    error: z.record(z.string(), z.unknown()).optional(),
+    retry: z.record(z.string(), z.unknown()).optional()
+  })
+  .strict();
+const otherMessageSchema = z
+  .object({
+    id: messageIdSchema,
+    time: z.object({ created: z.number() }).passthrough(),
+    type: z.enum([
+      "agent-switched",
+      "model-switched",
+      "location-switched",
+      "synthetic",
+      "system",
+      "skill",
+      "shell",
+      "compaction",
+      "idle"
+    ])
+  })
+  .passthrough();
+const messageSchema = z.union([
+  messageUserSchema,
+  assistantMessageSchema,
+  otherMessageSchema
+]);
+const messagesEnvelopeSchema = z
+  .object({
+    data: z.array(messageSchema),
+    cursor: sessionsCursorSchema
+  })
+  .strict();
+const messageEnvelopeSchema = z.object({ data: messageSchema }).strict();
+const activeEnvelopeSchema = z
+  .object({
+    data: z.record(
+      z.string().regex(/^ses[A-Za-z0-9._-]*$/),
+      z.object({ type: z.literal("running") }).strict()
+    )
+  })
+  .strict();
+const permissionRequestSchema = z
+  .object({
+    id: z.string(),
+    sessionID: sessionIdSchema,
+    action: z.string(),
+    resources: z.array(z.string()),
+    save: z.array(z.string()).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    source: z.unknown().optional(),
+    message: z.string().optional()
+  })
+  .strict();
+const permissionEnvelopeSchema = z
+  .object({ data: z.array(permissionRequestSchema) })
+  .strict();
+const formInfoSchema = z
+  .object({
+    id: z.string(),
+    sessionID: sessionIdSchema,
+    title: z.string(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    fields: z.array(z.unknown())
+  })
+  .strict();
+const formEnvelopeSchema = z.object({ data: z.array(formInfoSchema) }).strict();
+const interruptResponseSchema = z.object({ interrupted: z.boolean() }).strict();
+
+export type OpencodeInboxUser = {
+  id: string;
+  sessionID: string;
+  created: number;
+  type: "user";
+  text: string;
+  delivery: "steer" | "queue";
+};
+
+export type OpencodeInboxItem =
+  | OpencodeInboxUser
+  | {
+      id: string;
+      sessionID: string;
+      created: number;
+      type: "synthetic" | "compaction" | "move";
+    };
+
+export type OpencodePromptInput = {
+  id: string;
+  text: string;
+  delivery: "steer" | "queue";
+  resume: boolean;
+};
+
+export type OpencodeMessage = z.infer<typeof messageSchema>;
+
+export type OpencodeMessageListResult = {
+  messages: OpencodeMessage[];
+  cursor: { previous: string | null; next: string | null };
+};
+
 export type OpencodeSession = z.infer<typeof sessionSchema>;
 export type OpencodeLocationSwitchEvent = z.infer<typeof locationSwitchEventSchema>;
 
@@ -243,6 +469,7 @@ export type OpencodeCreateSessionInput = {
   title?: string;
   location: { directory: string };
   metadata?: Record<string, unknown>;
+  permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
 };
 
 export type OpencodeLocationSwitchListResult = {
@@ -534,7 +761,8 @@ export class OpencodeClient {
       id: input.id,
       ...(input.title !== undefined ? { title: input.title } : {}),
       location: { directory: input.location.directory },
-      ...(input.metadata !== undefined ? { metadata: input.metadata } : {})
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      ...(input.permissions !== undefined ? { permissions: input.permissions } : {})
     };
     const result = await this.request({
       method: "POST",
@@ -580,5 +808,161 @@ export class OpencodeClient {
       decode: (value) => locationSwitchEnvelopeSchema.parse(value)
     });
     return { events: result.data, cursor: result.cursor };
+  }
+
+  async sendPrompt(
+    sessionId: string,
+    input: OpencodePromptInput,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeInboxUser> {
+    const result = await this.request({
+      method: "POST",
+      path: `/api/session/${encodeURIComponent(sessionId)}/prompt`,
+      body: {
+        id: input.id,
+        text: input.text,
+        delivery: input.delivery,
+        resume: input.resume
+      },
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => promptEnvelopeSchema.parse(value)
+    });
+    return {
+      id: result.data.id,
+      sessionID: result.data.sessionID,
+      created: result.data.time.created,
+      type: "user",
+      text: result.data.payload.text,
+      delivery: result.data.delivery
+    };
+  }
+
+  async listInbox(
+    sessionId: string,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeInboxItem[]> {
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/inbox`,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => inboxEnvelopeSchema.parse(value)
+    });
+    return result.data.map((item) => {
+      if (item.type === "user") {
+        return {
+          id: item.id,
+          sessionID: item.sessionID,
+          created: item.time.created,
+          type: "user",
+          text: item.payload.text,
+          delivery: item.delivery
+        };
+      }
+      return {
+        id: item.id,
+        sessionID: item.sessionID,
+        created: item.time.created,
+        type: item.type
+      };
+    });
+  }
+
+  async listMessages(
+    sessionId: string,
+    options: {
+      limit?: number;
+      order?: "asc" | "desc";
+      cursor?: string;
+      type?: string;
+    } = {},
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeMessageListResult> {
+    const query: Record<string, OpencodeQueryValue> = {
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.order !== undefined ? { order: options.order } : {}),
+      ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+      ...(options.type !== undefined ? { type: options.type } : {})
+    };
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/message`,
+      query,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => messagesEnvelopeSchema.parse(value)
+    });
+    return { messages: result.data, cursor: result.cursor };
+  }
+
+  async getMessage(
+    sessionId: string,
+    messageId: string,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeMessage> {
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => messageEnvelopeSchema.parse(value)
+    });
+    return result.data;
+  }
+
+  async getActiveSessionIds(context: OpencodeCallContext = {}): Promise<string[]> {
+    const result = await this.request({
+      method: "GET",
+      path: "/api/session/active",
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => activeEnvelopeSchema.parse(value)
+    });
+    return Object.keys(result.data).sort();
+  }
+
+  async listPermissionIds(
+    sessionId: string,
+    context: OpencodeCallContext = {}
+  ): Promise<string[]> {
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/permission`,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => permissionEnvelopeSchema.parse(value)
+    });
+    return result.data.map((item) => item.id);
+  }
+
+  async listFormIds(
+    sessionId: string,
+    context: OpencodeCallContext = {}
+  ): Promise<string[]> {
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/form`,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => formEnvelopeSchema.parse(value)
+    });
+    return result.data.map((item) => item.id);
+  }
+
+  async interruptSession(
+    sessionId: string,
+    options: { resume?: boolean } = {},
+    context: OpencodeCallContext = {}
+  ): Promise<boolean> {
+    const result = await this.request({
+      method: "POST",
+      path: `/api/session/${encodeURIComponent(sessionId)}/interrupt`,
+      query: { resume: options.resume ?? false },
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => interruptResponseSchema.parse(value)
+    });
+    return result.interrupted;
   }
 }

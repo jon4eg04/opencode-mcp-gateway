@@ -27,6 +27,7 @@ export type FixtureProject = {
   id: string;
   name: string;
   directory: string;
+  allowedSessionIds?: string[];
 };
 
 export type JsonConfig = {

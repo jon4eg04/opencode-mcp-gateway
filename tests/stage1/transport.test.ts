@@ -325,14 +325,21 @@ describe("stage 1 MCP transport and auth", () => {
         expect(names).toEqual([
           "bridge_health",
           "list_projects",
+          "opencode_abort",
           "opencode_create_session",
+          "opencode_get_messages",
           "opencode_get_session",
-          "opencode_list_sessions"
+          "opencode_get_session_status",
+          "opencode_list_sessions",
+          "opencode_send_message"
+        ]);
+        const writeTools = new Set([
+          "opencode_create_session",
+          "opencode_send_message",
+          "opencode_abort"
         ]);
         for (const tool of listed.tools) {
-          expect(tool.annotations?.readOnlyHint, tool.name).toBe(
-            tool.name !== "opencode_create_session"
-          );
+          expect(tool.annotations?.readOnlyHint, tool.name).toBe(!writeTools.has(tool.name));
           expect("execution" in tool, tool.name).toBe(false);
         }
       } finally {
