@@ -35,10 +35,20 @@ type CachedJwks = {
   keySet: ReturnType<typeof createLocalJWKSet>;
   keys: JWK[];
   expiresAt: number;
+};
+
+type JwksFetchResult = {
+  keySet: ReturnType<typeof createLocalJWKSet>;
+  keys: JWK[];
+};
+
+type RefreshState = {
   lastForcedRefreshAt: number;
+  inFlight: Promise<JwksFetchResult> | null;
 };
 
 const jwksCache = new Map<string, CachedJwks>();
+const refreshStates = new Map<string, RefreshState>();
 const discoveryCache = new Map<string, { jwksUri: string; expiresAt: number }>();
 
 function validateJwksUrl(value: string): string {
@@ -127,35 +137,55 @@ async function getLocalJwks(
   if (!forceRefresh && cached && cached.expiresAt > now) {
     return { keySet: cached.keySet, keys: cached.keys, cacheKey };
   }
+
+  let state = refreshStates.get(cacheKey);
+  if (!state) {
+    state = { lastForcedRefreshAt: 0, inFlight: null };
+    refreshStates.set(cacheKey, state);
+  }
+  if (state.inFlight) {
+    const result = await state.inFlight;
+    return { ...result, cacheKey };
+  }
   if (
     forceRefresh &&
     cached &&
     cached.expiresAt > now &&
-    now - cached.lastForcedRefreshAt < FORCED_REFRESH_COOLDOWN_MS
+    state.lastForcedRefreshAt > 0 &&
+    now - state.lastForcedRefreshAt < FORCED_REFRESH_COOLDOWN_MS
   ) {
     return { keySet: cached.keySet, keys: cached.keys, cacheKey };
   }
-
-  const body = await fetchJson(jwksUri);
-  if (
-    typeof body !== "object" ||
-    body === null ||
-    !("keys" in body) ||
-    !Array.isArray((body as { keys?: unknown }).keys)
-  ) {
-    throw new Error("JWKS response is missing keys");
+  if (forceRefresh) {
+    state.lastForcedRefreshAt = now;
   }
-  const keys = (body as { keys: JWK[] }).keys;
-  const keySet = createLocalJWKSet({ keys });
-  const keysChanged = !cached || JSON.stringify(cached.keys) !== JSON.stringify(keys);
-  jwksCache.set(cacheKey, {
-    keySet,
-    keys,
-    expiresAt: now + JWKS_CACHE_TTL_MS,
-    lastForcedRefreshAt:
-      forceRefresh && keysChanged ? now : (cached?.lastForcedRefreshAt ?? 0)
-  });
-  return { keySet, keys, cacheKey };
+
+  const flight = (async (): Promise<JwksFetchResult> => {
+    const body = await fetchJson(jwksUri);
+    if (
+      typeof body !== "object" ||
+      body === null ||
+      !("keys" in body) ||
+      !Array.isArray((body as { keys?: unknown }).keys)
+    ) {
+      throw new Error("JWKS response is missing keys");
+    }
+    const keys = (body as { keys: JWK[] }).keys;
+    const keySet = createLocalJWKSet({ keys });
+    jwksCache.set(cacheKey, {
+      keySet,
+      keys,
+      expiresAt: Date.now() + JWKS_CACHE_TTL_MS
+    });
+    return { keySet, keys };
+  })();
+  state.inFlight = flight;
+  const clearFlight = (): void => {
+    if (state.inFlight === flight) state.inFlight = null;
+  };
+  flight.then(clearFlight, clearFlight);
+  const result = await flight;
+  return { ...result, cacheKey };
 }
 
 function tokenScopes(payload: Record<string, unknown>): string[] {

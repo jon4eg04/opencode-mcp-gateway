@@ -9,10 +9,12 @@ import type { GatewayConfig, OAuthAuthConfig } from "../config/gateway.js";
 import { createBridgeMcpServer } from "../mcp/tools.js";
 import { ProjectRegistry } from "../security/projects.js";
 import { verifyOAuthAccessToken } from "../auth/oauth.js";
+import { createTokenBucketRateLimiter, type RateLimiter } from "./rate-limit.js";
 
 export type BridgeRuntime = {
   config: GatewayConfig;
   registry: ProjectRegistry;
+  rateLimiter?: RateLimiter;
 };
 
 export function createRuntime(config: GatewayConfig): BridgeRuntime {
@@ -200,8 +202,21 @@ export async function startHttpServer(runtime: BridgeRuntime): Promise<Server> {
     }
     next();
   };
+  const rateLimiter = runtime.rateLimiter ?? createTokenBucketRateLimiter();
+  const limitMcp = (req: Request, res: Response, next: NextFunction): void => {
+    const decision = rateLimiter.consume();
+    if (decision.allowed) {
+      next();
+      return;
+    }
+    res.status(429).set("Retry-After", String(decision.retryAfterSeconds)).json({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Too many MCP requests" },
+      id: null
+    });
+  };
 
-  app.post("/mcp", requireAuth, async (req: Request, res: Response) => {
+  app.post("/mcp", requireAuth, limitMcp, async (req: Request, res: Response) => {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true
@@ -232,7 +247,7 @@ export async function startHttpServer(runtime: BridgeRuntime): Promise<Server> {
     }
   });
 
-  app.get("/mcp", requireAuth, (_req, res) => {
+  app.get("/mcp", requireAuth, limitMcp, (_req, res) => {
     res.status(405).set("Allow", "POST").json({
       jsonrpc: "2.0",
       error: { code: -32000, message: "Method Not Allowed" },
@@ -240,7 +255,7 @@ export async function startHttpServer(runtime: BridgeRuntime): Promise<Server> {
     });
   });
 
-  app.delete("/mcp", requireAuth, (_req, res) => {
+  app.delete("/mcp", requireAuth, limitMcp, (_req, res) => {
     res.status(405).set("Allow", "POST").json({
       jsonrpc: "2.0",
       error: { code: -32000, message: "Method Not Allowed" },

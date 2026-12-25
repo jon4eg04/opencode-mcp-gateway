@@ -479,6 +479,32 @@ describe("stage 1 MCP transport and auth", () => {
     }
   });
 
+  it("rate limits authenticated MCP calls with a deterministic 429", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      for (let i = 0; i < 20; i += 1) {
+        const allowed = await rawHttpRequest(server.port, {
+          method: "GET",
+          path: "/mcp",
+          headers: { authorization: `Bearer ${VALID_TOKEN}` }
+        });
+        expect(allowed.status, `request ${i + 1}`).toBe(405);
+      }
+      const limited = await rawHttpRequest(server.port, {
+        method: "GET",
+        path: "/mcp",
+        headers: { authorization: `Bearer ${VALID_TOKEN}` }
+      });
+      expect(limited.status).toBe(429);
+      expect(Number(limited.headers["retry-after"])).toBeGreaterThan(0);
+      expect(limited.body).not.toContain(VALID_TOKEN);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
   it("does not add process signal listeners per HTTP server instance", async () => {
     const beforeSigint = process.listenerCount("SIGINT");
     const beforeSigterm = process.listenerCount("SIGTERM");

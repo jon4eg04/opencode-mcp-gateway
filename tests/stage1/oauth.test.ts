@@ -310,10 +310,45 @@ describe("stage 1 OAuth 2.1 Resource Server token validation", () => {
   });
 
   it("refreshes JWKS on key rotation and fails closed when JWKS is unavailable", async () => {
-    activeJwks = [initialPublicJwk, rotatedPublicJwk];
-    const rotatedToken = await signToken({ key: rotatedPrivateKey, kid: "rotated-key" });
-    const rotatedResponse = await callMcp(rotatedToken);
-    expect(rotatedResponse.status).toBe(200);
+    const rotating = await startGatewayWithAuth({
+      authorizationServers: [ISSUER],
+      allowedSubjects: [{ issuer: ISSUER, subject: OWNER_SUBJECT }],
+      jwksUri: jwksUrl.replace(/\?.*$/, `?cache=${jwksCacheBuster}-rotation`)
+    });
+    try {
+      const warm = await signToken({ audience: rotating.resource });
+      const warmResponse = await rawHttpRequest(rotating.server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${warm}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(warmResponse.status).toBe(200);
+
+      activeJwks = [initialPublicJwk, rotatedPublicJwk];
+      const rotatedToken = await signToken({
+        key: rotatedPrivateKey,
+        kid: "rotated-key",
+        audience: rotating.resource
+      });
+      const rotatedResponse = await rawHttpRequest(rotating.server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${rotatedToken}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(rotatedResponse.status).toBe(200);
+    } finally {
+      await rotating.server.close();
+    }
 
     const closedPort = await freePort();
     const unavailable = await startGatewayWithAuth({

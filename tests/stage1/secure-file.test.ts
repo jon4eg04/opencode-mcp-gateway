@@ -143,6 +143,39 @@ describe("stage 1 protected config file", () => {
     }
   });
 
+  it("creates the temporary Windows directory atomically with a protected DACL and never alters the parent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "stage1-acl-atomic-"));
+    const path = join(root, "gateway.config.json");
+    try {
+      const createdPaths: string[] = [];
+      const aclTouchedPaths: string[] = [];
+      const ops = fakeOps({
+        createPrivateDirectory: async (dirPath) => {
+          expect(existsSync(dirPath)).toBe(false);
+          createdPaths.push(dirPath);
+          await mkdir(dirPath, { recursive: true });
+        },
+        readEffectiveDirectoryAcl: async (dirPath) => {
+          aclTouchedPaths.push(dirPath);
+          return privateAcl();
+        },
+        restrictToUser: async (filePath) => {
+          aclTouchedPaths.push(filePath);
+        },
+        readEffectiveAcl: async (filePath) => {
+          aclTouchedPaths.push(filePath);
+          return privateAcl();
+        }
+      });
+      await createProtectedFile(path, '{"ok":true}', { platform: "win32", aclOps: ops });
+      expect(createdPaths).toHaveLength(1);
+      expect(aclTouchedPaths.every((touched) => touched !== root)).toBe(true);
+      expect(aclTouchedPaths.every((touched) => touched.startsWith(createdPaths[0]!))).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("creates no file before the temporary directory ACL is verified", async () => {
     const root = await mkdtemp(join(tmpdir(), "stage1-acl-dir-"));
     const path = join(root, "gateway.config.json");

@@ -103,17 +103,53 @@ function fileRestrictionScript(): string {
   ].join("; ");
 }
 
-function directoryRestrictionScript(): string {
+function atomicDirectoryCreationScript(): string {
+  const source = `
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class GatewayNativeDirectory {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct SECURITY_ATTRIBUTES {
+    public int nLength;
+    public IntPtr lpSecurityDescriptor;
+    [MarshalAs(UnmanagedType.Bool)]
+    public bool bInheritHandle;
+  }
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string sddl, uint revision, out IntPtr descriptor, out uint size);
+  [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CreateDirectory(string path, ref SECURITY_ATTRIBUTES attributes);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool LocalFree(IntPtr handle);
+  public static void Create(string path, string sddl) {
+    IntPtr descriptor;
+    uint size;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out descriptor, out size)) {
+      throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    try {
+      SECURITY_ATTRIBUTES attributes = new SECURITY_ATTRIBUTES();
+      attributes.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+      attributes.lpSecurityDescriptor = descriptor;
+      attributes.bInheritHandle = false;
+      if (!CreateDirectory(path, ref attributes)) {
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+      }
+    } finally {
+      LocalFree(descriptor);
+    }
+  }
+}`;
   return [
     "$ErrorActionPreference = 'Stop'",
-    "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:ACL_TARGET_SID)",
-    "$acl = [System.Security.AccessControl.DirectorySecurity]::new()",
-    "$acl.SetAccessRuleProtection($true, $false)",
-    "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)",
-    "$acl.AddAccessRule($rule)",
-    "$acl.SetOwner($sid)",
-    "[System.IO.Directory]::SetAccessControl($env:ACL_PROBE_PATH, $acl)"
-  ].join("; ");
+    "Add-Type -TypeDefinition @'",
+    source,
+    "'@",
+    "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:ACL_TARGET_SID).Value",
+    "$sddl = \"O:$sid\" + \"D:P(A;OICI;FA;;;$sid)\"",
+    "[GatewayNativeDirectory]::Create($env:ACL_PROBE_PATH, $sddl)"
+  ].join("\n");
 }
 
 function defaultWindowsAclOps(): WindowsAclOps {
@@ -131,10 +167,10 @@ function defaultWindowsAclOps(): WindowsAclOps {
     createPrivateDirectory: async (dirPath, sid) => {
       await execFileAsync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", directoryRestrictionScript()],
+        ["-NoProfile", "-NonInteractive", "-Command", atomicDirectoryCreationScript()],
         {
           env: windowsPowerShellEnv(dirPath, { ACL_TARGET_SID: sid }),
-          timeout: 10_000,
+          timeout: 20_000,
           windowsHide: true
         }
       );
@@ -273,8 +309,9 @@ export async function createProtectedFile(
         .slice(2)}`
     );
     try {
-      mkdirSync(tempDir, { mode: 0o700 });
       const sid = await aclOps.getCurrentUserSid();
+      // Creation and DACL assignment are one native operation; there is no
+      // interval in which an inherited, non-private directory exists.
       await aclOps.createPrivateDirectory(tempDir, sid);
       const dirAcl = await aclOps.readEffectiveDirectoryAcl(tempDir);
       const dirVerified = isWindowsAclPrivateWithReasons(dirAcl, sid);
