@@ -28,6 +28,36 @@ type TestClient = OpencodeClient & {
   }) => Promise<T>;
 };
 
+type SessionClient = TestClient & {
+  listSessions: (options: {
+    directory: string;
+    limit?: number;
+    search?: string;
+    cursor?: string;
+  }) => Promise<{
+    sessions: Array<Record<string, unknown>>;
+    cursor: { previous: string | null; next: string | null };
+  }>;
+  createSession: (input: {
+    id: string;
+    title?: string;
+    location: { directory: string };
+    metadata?: Record<string, unknown>;
+  }) => Promise<Record<string, unknown>>;
+  getSession: (sessionId: string) => Promise<Record<string, unknown>>;
+  listLocationSwitchedEvents: (
+    sessionId: string,
+    options?: { limit?: number; cursor?: string }
+  ) => Promise<{
+    events: Array<{
+      type: string;
+      location: { directory: string };
+      previous: { location: { directory: string } } | null;
+    }>;
+    cursor: { previous: string | null; next: string | null };
+  }>;
+};
+
 function makeClient(
   fetchImpl: typeof fetch,
   extra: { timeoutMs?: number; maxResponseBytes?: number } = {}
@@ -116,9 +146,6 @@ describe("OpenCode v2 typed client", () => {
     const retired = client as unknown as Record<string, unknown>;
     for (const method of [
       "health",
-      "listSessions",
-      "createSession",
-      "getSession",
       "getSessionStatus",
       "abortSession",
       "getMessages",
@@ -471,6 +498,169 @@ describe("OpenCode v2 typed client", () => {
     } finally {
       await target.close();
     }
+  });
+
+  it("implements exact OpenCode v2.6.7 session list/create/get routes and schemas", async () => {
+    const session = loadFixture<{ data: Record<string, unknown> }>("responses/session.json").data;
+    const listFixture = loadFixture<{
+      data: Array<Record<string, unknown>>;
+      cursor: { previous: string | null; next: string | null };
+    }>("responses/session-list.json");
+    const switchEvent = {
+      id: "msg_switch_1",
+      type: "location-switched",
+      time: { created: 1700000000000 },
+      location: { directory: "/workspace/example-project" },
+      previous: { location: { directory: "/workspace/example-project" } }
+    };
+    const calls: Array<{ url: URL; init: RequestInit }> = [];
+    const fetchWithFixtures: typeof fetch = async (input, init = {}) => {
+      calls.push({ url: new URL(String(input)), init });
+      const url = new URL(String(input));
+      if (url.pathname === "/api/session" && (init.method ?? "GET").toUpperCase() === "POST") {
+        return jsonResponse({ data: session });
+      }
+      if (url.pathname === "/api/session/ses_fixture_created/message") {
+        return jsonResponse({ data: [switchEvent], cursor: { previous: null, next: null } });
+      }
+      if (url.pathname === "/api/session/ses_fixture_created") {
+        return jsonResponse({ data: session });
+      }
+      if (url.pathname === "/api/session") {
+        return jsonResponse(
+          url.searchParams.has("cursor")
+            ? { data: [session], cursor: { previous: null, next: null } }
+            : listFixture
+        );
+      }
+      return jsonResponse({});
+    };
+    const sessionClient = new OpencodeClient({
+      baseUrl: "http://127.0.0.1:4096/",
+      username: "u",
+      password: "p",
+      fetchImpl: fetchWithFixtures
+    }) as unknown as SessionClient;
+
+    const list = await sessionClient.listSessions({
+      directory: "/workspace/example-project",
+      limit: 50,
+      search: "fixture"
+    });
+    expect(list.sessions).toHaveLength(1);
+    expect(list.cursor).toEqual({ previous: null, next: "cursor_fixture_next" });
+    const listUrl = calls[0]!.url;
+    expect(listUrl.pathname).toBe("/api/session");
+    expect((calls[0]!.init.method ?? "GET").toUpperCase()).toBe("GET");
+    expect(listUrl.searchParams.get("directory")).toBe("/workspace/example-project");
+    expect(listUrl.searchParams.get("limit")).toBe("50");
+    expect(listUrl.searchParams.get("search")).toBe("fixture");
+    expect(listUrl.searchParams.has("cursor")).toBe(false);
+
+    const created = await sessionClient.createSession({
+      id: "ses_fixture_created",
+      title: "Fixture session",
+      location: { directory: "/workspace/example-project" },
+      metadata: { fixture: true }
+    });
+    expect(created.id).toBe("ses_fixture_created");
+    const createCall = calls[1]!;
+    expect(createCall.url.pathname).toBe("/api/session");
+    expect((createCall.init.method ?? "").toUpperCase()).toBe("POST");
+    expect(JSON.parse(String(createCall.init.body))).toEqual({
+      id: "ses_fixture_created",
+      title: "Fixture session",
+      location: { directory: "/workspace/example-project" },
+      metadata: { fixture: true }
+    });
+
+    const fetched = await sessionClient.getSession("ses_fixture_created");
+    expect(fetched.id).toBe("ses_fixture_created");
+    expect(calls[2]!.url.pathname).toBe("/api/session/ses_fixture_created");
+
+    const switched = await sessionClient.listLocationSwitchedEvents("ses_fixture_created");
+    expect(switched.events).toHaveLength(1);
+    expect(switched.events[0]?.type).toBe("location-switched");
+    const messageUrl = calls[3]!.url;
+    expect(messageUrl.pathname).toBe("/api/session/ses_fixture_created/message");
+    expect(messageUrl.searchParams.get("type")).toBe("location-switched");
+    expect(messageUrl.searchParams.get("limit")).toBe("50");
+  });
+
+  it("validates session response envelopes and raw upstream payloads strictly", async () => {
+    const session = loadFixture<{ data: Record<string, unknown> }>("responses/session.json").data;
+    const listFixture = loadFixture<Record<string, unknown>>("responses/session-list.json");
+    const invalidCases: Array<{
+      label: string;
+      response: unknown;
+      call: (client: SessionClient) => Promise<unknown>;
+    }> = [
+      {
+        label: "list envelope extra key",
+        response: { ...listFixture, unexpected: "FIELD_SENTINEL" },
+        call: (client) => client.listSessions({ directory: "/workspace/example-project", limit: 50 })
+      },
+      {
+        label: "list item missing location",
+        response: {
+          data: [{ ...session, location: undefined }],
+          cursor: { previous: null, next: null }
+        },
+        call: (client) => client.listSessions({ directory: "/workspace/example-project", limit: 50 })
+      },
+      {
+        label: "session item extra key",
+        response: { data: { ...session, extra: "FIELD_SENTINEL" } },
+        call: (client) => client.getSession("ses_fixture_created")
+      },
+      {
+        label: "get envelope extra key",
+        response: { data: session, extra: "FIELD_SENTINEL" },
+        call: (client) => client.getSession("ses_fixture_created")
+      },
+      {
+        label: "location-switch envelope extra key",
+        response: {
+          data: [
+            {
+              id: "msg_switch_1",
+              type: "location-switched",
+              time: { created: 1 },
+              location: { directory: "/workspace/example-project" },
+              previous: null
+            }
+          ],
+          cursor: { previous: null, next: null },
+          extra: "FIELD_SENTINEL"
+        },
+        call: (client) => client.listLocationSwitchedEvents("ses_fixture_created")
+      }
+    ];
+    for (const testCase of invalidCases) {
+      const { client } = makeClient(async () => jsonResponse(testCase.response));
+      const error = await rejectionOf(testCase.call(client as unknown as SessionClient));
+      expect(error.code, testCase.label).toBe("PROTOCOL");
+      expect(error.message, testCase.label).not.toContain("FIELD_SENTINEL");
+    }
+
+    const { client } = makeClient(async () =>
+      jsonResponse({
+        data: [
+          {
+            id: "msg_switch_1",
+            type: "location-switched",
+            time: { created: 1 },
+            location: { directory: "/workspace/example-project" },
+            previous: null
+          }
+        ],
+        cursor: { previous: null, next: null }
+      })
+    );
+    const switched = await (client as unknown as SessionClient).listLocationSwitchedEvents(
+      "ses_fixture_created"
+    );
+    expect(switched.events[0]?.previous).toBeNull();
   });
 
   it("reports an unavailable backend safely and recovers on a later request", async () => {

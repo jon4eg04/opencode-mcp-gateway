@@ -9,12 +9,15 @@ import type { GatewayConfig, OAuthAuthConfig } from "../config/gateway.js";
 import { createBridgeMcpServer } from "../mcp/tools.js";
 import { ProjectRegistry } from "../security/projects.js";
 import { verifyOAuthAccessToken } from "../auth/oauth.js";
+import { OpencodeClient } from "../opencode/client.js";
+import { SessionAccessor } from "../sessions/accessor.js";
 import { createTokenBucketRateLimiter, type RateLimiter } from "./rate-limit.js";
 
 export type BridgeRuntime = {
   config: GatewayConfig;
   registry: ProjectRegistry;
   rateLimiter?: RateLimiter;
+  sessionAccessor?: SessionAccessor;
 };
 
 export function createRuntime(config: GatewayConfig): BridgeRuntime {
@@ -130,7 +133,14 @@ export async function startHttpServer(runtime: BridgeRuntime): Promise<Server> {
     runtime.registry instanceof ProjectRegistry
       ? runtime.registry
       : new ProjectRegistry(config.projects ?? []);
-  const context = { config, registry };
+  const client = new OpencodeClient({
+    baseUrl: config.opencode.baseUrl,
+    username: config.opencode.username,
+    password: config.opencode.password
+  });
+  const sessions =
+    runtime.sessionAccessor ?? new SessionAccessor(client, registry);
+  const context = { config, registry, sessions };
 
   const app = express();
   app.disable("x-powered-by");

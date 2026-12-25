@@ -85,6 +85,166 @@ const serverInfoSchema = z
   })
   .strict();
 
+const sessionIdSchema = z.string().regex(/^ses/);
+const locationRefSchema = z.object({ directory: z.string() }).strict();
+const modelRefSchema = z
+  .object({
+    id: z.string(),
+    providerID: z.string(),
+    variant: z.string().optional()
+  })
+  .strict();
+const permissionRuleSchema = z
+  .object({
+    action: z.string(),
+    resource: z.string(),
+    effect: z.enum(["allow", "deny", "ask"])
+  })
+  .strict();
+const fileDiffSchema = z
+  .object({
+    file: z.string(),
+    patch: z.string(),
+    additions: z.number().int().nonnegative(),
+    deletions: z.number().int().nonnegative(),
+    status: z.enum(["added", "deleted", "modified"]),
+    more: z.literal(true).optional()
+  })
+  .strict();
+const sessionForkBoundarySchema = z.union([
+  z
+    .object({
+      type: z.literal("before"),
+      messageID: z.string().regex(/^msg_/)
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("through"),
+      messageID: z.string().regex(/^msg_/)
+    })
+    .strict()
+]);
+const sessionRevertSchema = z
+  .object({
+    messageID: z.string().regex(/^msg_/),
+    partID: z.string().optional(),
+    snapshot: z.string().optional(),
+    files: z.array(fileDiffSchema).optional()
+  })
+  .strict();
+const sessionSchema = z
+  .object({
+    id: sessionIdSchema,
+    parentID: sessionIdSchema.optional(),
+    fork: z
+      .object({
+        sessionID: sessionIdSchema,
+        boundary: sessionForkBoundarySchema
+      })
+      .strict()
+      .optional(),
+    projectID: z.string(),
+    agent: z.string().optional(),
+    model: modelRefSchema.optional(),
+    cost: z.number(),
+    tokens: z
+      .object({
+        input: z.number(),
+        output: z.number(),
+        reasoning: z.number(),
+        cache: z.object({ read: z.number(), write: z.number() }).strict()
+      })
+      .strict(),
+    outcome: z.enum(["succeeded", "failed", "interrupted"]).optional(),
+    time: z
+      .object({
+        created: z.number(),
+        updated: z.number(),
+        busy: z.number().optional(),
+        idle: z.number().optional(),
+        viewed: z.number().optional(),
+        archived: z.number().optional()
+      })
+      .strict(),
+    title: z.string().optional(),
+    subpath: z.string().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    permissions: z.array(permissionRuleSchema).optional(),
+    revert: sessionRevertSchema.optional(),
+    location: locationRefSchema
+  })
+  .strict();
+
+const sessionsCursorSchema = z
+  .object({
+    previous: z.string().nullable(),
+    next: z.string().nullable()
+  })
+  .strict();
+
+const sessionEnvelopeSchema = z.object({ data: sessionSchema }).strict();
+const sessionListEnvelopeSchema = z
+  .object({
+    data: z.array(sessionSchema),
+    cursor: sessionsCursorSchema
+  })
+  .strict();
+
+const locationSwitchEventSchema = z
+  .object({
+    id: z.string().regex(/^msg_/),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    time: z.object({ created: z.number() }).strict(),
+    type: z.literal("location-switched"),
+    projectID: z.string().optional(),
+    subpath: z.string().optional(),
+    location: locationRefSchema,
+    previous: z
+      .object({
+        location: locationRefSchema,
+        projectID: z.string().optional(),
+        subpath: z.string().optional()
+      })
+      .strict()
+      .nullable()
+  })
+  .strict();
+
+const locationSwitchEnvelopeSchema = z
+  .object({
+    data: z.array(locationSwitchEventSchema),
+    cursor: sessionsCursorSchema
+  })
+  .strict();
+
+export type OpencodeSession = z.infer<typeof sessionSchema>;
+export type OpencodeLocationSwitchEvent = z.infer<typeof locationSwitchEventSchema>;
+
+export type OpencodeSessionListOptions = {
+  directory: string;
+  limit?: number;
+  search?: string;
+  cursor?: string;
+};
+
+export type OpencodeSessionListResult = {
+  sessions: OpencodeSession[];
+  cursor: { previous: string | null; next: string | null };
+};
+
+export type OpencodeCreateSessionInput = {
+  id: string;
+  title?: string;
+  location: { directory: string };
+  metadata?: Record<string, unknown>;
+};
+
+export type OpencodeLocationSwitchListResult = {
+  events: OpencodeLocationSwitchEvent[];
+  cursor: { previous: string | null; next: string | null };
+};
+
 function clientError(
   code: OpencodeClientErrorCode,
   message: string,
@@ -326,5 +486,68 @@ export class OpencodeClient {
         ? { persistentPty: info.capabilities.persistentPty ?? null }
         : null
     };
+  }
+
+  async listSessions(options: OpencodeSessionListOptions): Promise<OpencodeSessionListResult> {
+    const query: Record<string, OpencodeQueryValue> = {
+      directory: options.directory,
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.search ? { search: options.search } : {}),
+      ...(options.cursor ? { cursor: options.cursor } : {})
+    };
+    const result = await this.request({
+      method: "GET",
+      path: "/api/session",
+      query,
+      expectStatus: 200,
+      decode: (value) => sessionListEnvelopeSchema.parse(value)
+    });
+    return { sessions: result.data, cursor: result.cursor };
+  }
+
+  async createSession(input: OpencodeCreateSessionInput): Promise<OpencodeSession> {
+    const body = {
+      id: input.id,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      location: { directory: input.location.directory },
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {})
+    };
+    const result = await this.request({
+      method: "POST",
+      path: "/api/session",
+      body,
+      expectStatus: 200,
+      decode: (value) => sessionEnvelopeSchema.parse(value)
+    });
+    return result.data;
+  }
+
+  async getSession(sessionId: string): Promise<OpencodeSession> {
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}`,
+      expectStatus: 200,
+      decode: (value) => sessionEnvelopeSchema.parse(value)
+    });
+    return result.data;
+  }
+
+  async listLocationSwitchedEvents(
+    sessionId: string,
+    options: { limit?: number; cursor?: string } = {}
+  ): Promise<OpencodeLocationSwitchListResult> {
+    const query: Record<string, OpencodeQueryValue> = {
+      type: "location-switched",
+      limit: options.limit ?? 50,
+      ...(options.cursor ? { cursor: options.cursor } : {})
+    };
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/message`,
+      query,
+      expectStatus: 200,
+      decode: (value) => locationSwitchEnvelopeSchema.parse(value)
+    });
+    return { events: result.data, cursor: result.cursor };
   }
 }

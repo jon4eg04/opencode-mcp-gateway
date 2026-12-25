@@ -19,16 +19,6 @@ export type BridgeConfig = {
   cloudflaredBin: string;
 };
 
-export type BridgeSession = {
-  bridgeSessionId: string;
-  opencodeSessionId: string;
-  repoPath: string;
-  baseUrl: string;
-  title?: string;
-  createdAt: string;
-  updatedAt: string;
-};
-
 export type ToolResult<T extends JsonValue = JsonValue> = {
   isError?: boolean;
   structuredContent: T;

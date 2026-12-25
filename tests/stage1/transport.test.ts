@@ -314,7 +314,7 @@ describe("stage 1 MCP transport and auth", () => {
     }
   });
 
-  it("exposes only safe read-only tools during stage 1", async () => {
+  it("exposes the approved session tools with read-only and write annotations", async () => {
     const base = await makeBase();
     const server = await startWith(base);
     try {
@@ -322,9 +322,17 @@ describe("stage 1 MCP transport and auth", () => {
       try {
         const listed = await connection.client.listTools();
         const names = listed.tools.map((tool) => tool.name).sort();
-        expect(names).toEqual(["bridge_health", "list_projects"]);
+        expect(names).toEqual([
+          "bridge_health",
+          "list_projects",
+          "opencode_create_session",
+          "opencode_get_session",
+          "opencode_list_sessions"
+        ]);
         for (const tool of listed.tools) {
-          expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
+          expect(tool.annotations?.readOnlyHint, tool.name).toBe(
+            tool.name !== "opencode_create_session"
+          );
           expect("execution" in tool, tool.name).toBe(false);
         }
       } finally {

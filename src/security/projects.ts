@@ -112,6 +112,27 @@ export class ProjectRegistry {
     return project;
   }
 
+  getVerified(projectId: string): ProjectConfig {
+    const project = this.get(projectId);
+    let canonical: string;
+    let info: ReturnType<typeof statSync>;
+    try {
+      canonical = realpathSync(project.directory);
+      info = statSync(canonical);
+    } catch {
+      throw new UserError(`Project ${projectId} directory is no longer available`);
+    }
+    if (!info.isDirectory()) {
+      throw new UserError(`Project ${projectId} directory is not a directory`);
+    }
+    if (pathKey(canonical) !== pathKey(project.directory)) {
+      throw new UserError(
+        `Project ${projectId} directory no longer resolves to its configured canonical location`
+      );
+    }
+    return project;
+  }
+
   list(): ProjectSummary[] {
     return this.projects.map((project) => {
       let available = false;
