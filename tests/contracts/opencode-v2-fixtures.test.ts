@@ -25,7 +25,8 @@ type MinimalPathItem = {
 };
 
 const provenance = loadFixture<Provenance>("provenance.json");
-const subsetText = readFileSync(fixturePath("openapi-subset.json"), "utf8");
+// Git may check this file out with CRLF on Windows; the pinned digest is over LF-normalized UTF-8.
+const subsetText = readFileSync(fixturePath("openapi-subset.json"), "utf8").replace(/\r\n/g, "\n");
 const subset = JSON.parse(subsetText) as { paths: Record<string, MinimalPathItem> };
 
 describe("OpenCode v2.6.7 contract fixtures", () => {

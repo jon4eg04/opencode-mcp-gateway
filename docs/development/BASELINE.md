@@ -21,7 +21,7 @@
 - cloudflared `2026.12.2`; Tailscale CLI в PATH отсутствует
 - TypeScript `6.0.3`, Vitest `4.1.9`, `@modelcontextprotocol/sdk 1.29.0`, Zod `4.4.3`
 
-CI-матрица этапа 0 (`.github/workflows/ci.yml`): `ubuntu-latest`, `windows-latest`, `macos-latest`; Node `20.x` и `26.x`; pnpm `10.34.10`. Локально проверен только Windows/Node 26; Linux/macOS и Node 20 должны подтвердиться первым запуском CI.
+CI-матрица этапа 0 (`.github/workflows/ci.yml`): `ubuntu-latest`, `windows-latest`, `macos-latest`; Node `20.x` и `26.x`; pnpm `10.34.10`. Локально проверен Windows/Node 26; Linux/macOS и Node 20 подтверждаются запусками CI.
 
 ## 3. Закреплённый контракт OpenCode v2.6.7
 
@@ -33,7 +33,7 @@ CI-матрица этапа 0 (`.github/workflows/ci.yml`): `ubuntu-latest`, `w
 - Обезличенные синтетические ответы: `tests/fixtures/opencode-v2.6.7/responses/` (24 файла)
 - Mocks на основе fixtures: `tests/helpers/opencode-v2-mock.ts`
 
-Fixtures проверены локально на соответствие subset-схемам через транзитивно доступный Ajv 8.20.0; новая зависимость в проект не добавлялась. Регулярный тест проверяет digest источника/subset, наличие выбранных R1-операций, форму ключевых ответов и работу mock-fetch.
+Fixtures проверены локально на соответствие subset-схемам через транзитивно доступный Ajv 8.20.0; новая зависимость в проект не добавлялась. Регулярный тест проверяет digest источника/subset по UTF-8 с нормализованными LF (чтобы Windows checkout с CRLF не менял контрактный хеш), наличие выбранных R1-операций, форму ключевых ответов и работу mock-fetch.
 
 Экспериментальный адаптер `opencode-mcp-v2-test.mjs` изучен по AUDIT.md §4.4. Его фиксированные порт, URL, Windows-путь, токены/пароль и конфигурация в репозиторий не переносились.
 
@@ -111,5 +111,5 @@ Fixtures проверены локально на соответствие subse
 
 - `src/` не изменялся; все дефекты AUDIT.md остаются в продуктовом коде.
 - `config/env.ts` всё ещё вызывает `dotenv.config()` при импорте, поэтому для полной изоляции тестов в рабочем каталоге не должно быть пользовательского `.env`; исправление отложено до этапа 1 по SPEC §3.
-- CI-конфигурация создана, но GitHub Actions на момент отчёта не запускался; Linux/macOS и Node 20 не проверены локально.
+- CI-конфигурация создана; локально проверен Windows/Node 26, Linux/macOS и Node 20 подтверждаются запусками GitHub Actions.
 - Полная JSON Schema-валидация fixtures в постоянном тесте не подключена (Ajv не добавлялся в зависимости); проверены digest, выбранные операции, формы ответов и mock.
