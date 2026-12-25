@@ -108,16 +108,32 @@ function defaultWindowsAclOps(): WindowsAclOps {
   };
 }
 
+function windowsAclPrivacyReasons(acl: WindowsAcl, expectedSid: string): string[] {
+  const reasons: string[] = [];
+  if (!acl.protected) reasons.push("inheritance-not-disabled");
+  if (acl.ownerSid !== expectedSid) reasons.push("owner-mismatch");
+  if (acl.rules.length !== 1) {
+    reasons.push(`unexpected-rule-count:${acl.rules.length}`);
+  } else {
+    const rule = acl.rules[0];
+    if (!rule || rule.type.toLowerCase() !== "allow") reasons.push("unexpected-rule-type");
+    if (rule?.sid !== expectedSid) reasons.push("rule-sid-mismatch");
+    if (rule?.inherited) reasons.push("rule-inherited");
+    if (!rule?.rights.includes("FullControl")) reasons.push("insufficient-rights");
+  }
+  return reasons;
+}
+
+function isWindowsAclPrivateWithReasons(acl: WindowsAcl, expectedSid: string): {
+  ok: boolean;
+  reasons: string[];
+} {
+  const reasons = windowsAclPrivacyReasons(acl, expectedSid);
+  return { ok: reasons.length === 0, reasons };
+}
+
 export function isWindowsAclPrivate(acl: WindowsAcl, expectedSid: string): boolean {
-  if (!acl.protected || acl.ownerSid !== expectedSid || acl.rules.length !== 1) return false;
-  const rule = acl.rules[0];
-  return Boolean(
-    rule &&
-      rule.type.toLowerCase() === "allow" &&
-      rule.sid === expectedSid &&
-      !rule.inherited &&
-      rule.rights.includes("FullControl")
-  );
+  return isWindowsAclPrivateWithReasons(acl, expectedSid).ok;
 }
 
 function removeQuietly(path: string): void {
@@ -134,9 +150,10 @@ async function verifyWindowsFile(
 ): Promise<string> {
   const sid = await aclOps.getCurrentUserSid();
   const acl = await aclOps.readEffectiveAcl(filePath);
-  if (!isWindowsAclPrivate(acl, sid)) {
+  const verified = isWindowsAclPrivateWithReasons(acl, sid);
+  if (!verified.ok) {
     throw new Error(
-      "Config file is not private: effective Windows ACL must be protected, owned by the current user, and allow only that user FullControl"
+      `Config file is not private: effective Windows ACL must be protected, owned by the current user, and allow only that user FullControl (${verified.reasons.join(", ")})`
     );
   }
   return sid;
@@ -172,9 +189,10 @@ export async function createProtectedFile(
       const sid = await aclOps.getCurrentUserSid();
       await aclOps.restrictToUser(target, sid);
       const acl = await aclOps.readEffectiveAcl(target);
-      if (!isWindowsAclPrivate(acl, sid)) {
+      const verified = isWindowsAclPrivateWithReasons(acl, sid);
+      if (!verified.ok) {
         throw new Error(
-          "Config file is not private: effective Windows ACL verification failed after restriction"
+          `Config file is not private: effective Windows ACL verification failed after restriction (${verified.reasons.join(", ")})`
         );
       }
       const contentFd = openSync(target, "r+");
@@ -275,9 +293,10 @@ export function verifyProtectedFileSync(filePath: string): void {
   if (process.platform === "win32") {
     const sid = currentUserSidSync();
     const acl = readEffectiveAclSync(target);
-    if (!isWindowsAclPrivate(acl, sid)) {
+    const verified = isWindowsAclPrivateWithReasons(acl, sid);
+    if (!verified.ok) {
       throw new Error(
-        "Config file is not private: effective Windows ACL must be protected, owned by the current user, and allow only that user FullControl"
+        `Config file is not private: effective Windows ACL must be protected, owned by the current user, and allow only that user FullControl (${verified.reasons.join(", ")})`
       );
     }
     return;
