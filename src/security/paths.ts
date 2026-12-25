@@ -1,6 +1,6 @@
 import { access, readdir, realpath, stat } from "node:fs/promises";
 import { constants } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type ProjectSummary = {
   name: string;
@@ -22,7 +22,7 @@ export async function resolveExistingPath(path: string): Promise<string> {
 
 function isInside(parent: string, child: string): boolean {
   const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && rel !== ".." && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 export async function validateRepoPath(repoPath: string, allowedRoots: string[]): Promise<string> {

@@ -3,10 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll } from "vitest";
 
-// Stage 1 transport tests start several in-process HTTP servers; the legacy server
-// registers a pair of process signal listeners per instance until it is refactored.
-process.setMaxListeners(30);
-
 const isolatedKeys = [
   "HOME",
   "USERPROFILE",
@@ -60,7 +56,6 @@ process.env.XDG_CONFIG_HOME = join(testRoot, "xdg-config");
 process.env.XDG_DATA_HOME = join(testRoot, "xdg-data");
 process.env.XDG_CACHE_HOME = join(testRoot, "xdg-cache");
 process.env.XDG_STATE_HOME = join(testRoot, "xdg-state");
-process.env.OPENCODE_BRIDGE_STATE_DIR = join(testRoot, "state");
 
 afterAll(() => {
   for (const [key, value] of saved) {

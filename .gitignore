@@ -7,3 +7,5 @@ coverage
 .DS_Store
 *.log
 .opencode-chatgpt-bridge.json
+gateway.config.json
+gateway.config.*.json

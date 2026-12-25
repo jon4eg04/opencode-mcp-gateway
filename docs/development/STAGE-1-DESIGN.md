@@ -1,6 +1,6 @@
 # Этап 1: дизайн конфигурации, доступа, MCP-транспорта и Server Instructions
 
-Статус: **согласовано руководителем с дополнениями**: хранение MCP-токена в защищённом JSON-конфиге с приоритетом env; проверяемые эффективные Windows ACL без elevation; OAuth 2.1 Resource Server для штатного подключения ChatGPT при сохранении Bearer для интеграционных тестов. Продуктовый код (`src/`) на этапе подготовки не изменялся. Документ описывает контракты и границы этапа 1 по актуальным `SPEC.md` и `IMPLEMENTATION-PLAN.md`; после согласования по нему пишется минимальный GREEN.
+Статус: **реализовано в рамках этапа 1** на ветке `v2/windows` по согласованным SPEC/PLAN и поправкам руководителя (owner identity allowlist, проверяемые Windows ACL, OAuth 2.1 Resource Server, Bearer для интеграционных тестов, `jose` 6.3.1). Документ фиксирует контракты этапа 1; этап 2 не начат.
 
 ## 1. Границы этапа 1
 
@@ -58,7 +58,11 @@
     "resource": "https://gateway.example/mcp",
     "authorizationServers": ["https://authorization-server.example"],
     "audience": "https://gateway.example/mcp",
-    "requiredScopes": ["gateway.use"]
+    "requiredScopes": ["gateway.use"],
+    "allowedSubjects": [
+      { "issuer": "https://authorization-server.example", "subject": "owner-subject-id" }
+    ],
+    "jwksUri": "https://authorization-server.example/.well-known/jwks.json"
   }
 }
 ```
@@ -71,7 +75,7 @@
 - `opencode.baseUrl` в R1 — только `http://` на loopback (`127.0.0.0/8`, `::1` или `localhost`), без credentials в URL и без path/query, вводящих в заблуждение.
 - `auth.mode` по умолчанию `bearer` при наличии `token`; режимы `bearer` и `oauth2` взаимоисключающие. В `bearer`-режиме токен обязателен для `start`/`doctor` и должен иметь длину не меньше 32 байт (в `init` — 32 случайных байта CSPRNG в hex, 64 символа). `OPENCODE_GATEWAY_TOKEN` имеет приоритет над `auth.token` из JSON-конфига и не смешивается с OAuth-режимом.
 - `auth.token` разрешён в JSON-конфиге при условии защищённого создания/хранения файла; env `OPENCODE_GATEWAY_TOKEN` всегда перекрывает значение из файла. Токен не является ID MCP-сессии и не выводится в логах/ошибках/health.
-- В `oauth2`-режиме обязательны `resource` и непустой `authorizationServers`; `audience` по умолчанию равен `resource`; `requiredScopes` опционален. `resource` и `audience` должны быть HTTPS, кроме loopback HTTP для локальных интеграционных тестов; Authorization Server URL должны быть HTTPS. Статический Bearer-токен в этом режиме не используется.
+- В `oauth2`-режиме обязательны `resource`, непустой `authorizationServers` и непустой `allowedSubjects` (явный allowlist пар `issuer + subject` владельца); `audience` по умолчанию равен `resource`; `requiredScopes` опционален; `jwksUri` опционален (иначе discovery из метаданных AS). `resource` и `audience` должны быть HTTPS, кроме loopback HTTP для локальных интеграционных тестов; Authorization Server URL должны быть HTTPS. Статический Bearer-токен в этом режиме не используется.
 - `OPENCODE_SERVER_USERNAME` (default `opencode`) и `OPENCODE_SERVER_PASSWORD` — отдельные настройки Basic Auth к OpenCode; пароль не принимается из CLI и не возвращается в выводе/ошибках. Пароль обязателен для запуска R1.
 - Приоритет несекретных настроек: явный CLI (`--host`, `--port`, повторяемый `--allowed-host`, `--instructions-file`, `--opencode-url`) > env (`OPENCODE_GATEWAY_HOST`, `OPENCODE_GATEWAY_PORT`, `OPENCODE_GATEWAY_ALLOWED_HOSTS`, `OPENCODE_GATEWAY_INSTRUCTIONS_FILE`, `OPENCODE_BASE_URL`) > JSON-конфиг > документированные defaults.
 - Секреты не принимаются обычными CLI-аргументами (`--token`, `--opencode-password`); попытка отклоняется.
@@ -125,13 +129,13 @@
 ### 4.2. OAuth 2.1 Resource Server для штатного ChatGPT
 
 - Gateway выступает только **Resource Server (RS)** для MCP. Gateway не является Authorization Server (AS), не выпускает токены, не регистрирует OAuth-клиентов, не реализует собственный IdP и не проксирует authorization endpoint. Внешний AS и его метаданные выбирает и эксплуатирует оператор; конкретный AS не является зависимостью проекта.
-- Конфигурация `auth.mode = "oauth2"` содержит `resource`, непустой `authorizationServers`, опциональные `audience` (default = `resource`) и `requiredScopes`. OAuth-режим и статический bearer-токен взаимоисключающие.
+- Конфигурация `auth.mode = "oauth2"` содержит `resource`, непустой `authorizationServers`, явный `allowedSubjects` (пары `issuer + subject`), опциональные `audience` (default = `resource`), `requiredScopes` и `jwksUri`. OAuth-режим и статический bearer-токен взаимоисключающие.
 - Gateway публикует OAuth Protected Resource Metadata (RFC 9728) по `/.well-known/oauth-protected-resource` (и path-aware alias, если resource имеет path): `resource`, `authorization_servers`, `bearer_methods_supported: ["header"]`, `scopes_supported`. Метаданные Authorization Server (`/.well-known/oauth-authorization-server` / OIDC discovery) Gateway не подменяет и не эмулирует (такой маршрут должен быть `404`).
 - Клиентский flow: MCP-клиент/ChatGPT получает `401` с `WWW-Authenticate: Bearer resource_metadata="<URL>"`, обнаруживает AS через Protected Resource Metadata, проходит authorization code + PKCE у AS (с resource indicator по RFC 8707), получает access token для этого resource и повторяет MCP-запрос с `Authorization: Bearer <JWT>`.
-- Проверка access token на Gateway (fail closed): JWT-подпись по ключам AS (JWKS, полученным по HTTPS из доверенных метаданных AS), allowlist алгоритмов (без `none`/симметричных неожиданных alg), `iss` из доверенного AS, `aud`/resource соответствует настроенному `resource`/`audience`, `exp`/`nbf`/`iat` с ограниченным clock skew, обязательные `requiredScopes`, корректные типы claims. Невалидный, просроченный, чужой audience, unsigned или неподдерживаемый токен — `401` с `WWW-Authenticate` (без утечки токена/деталей ключей в тело).
+- Проверка access token на Gateway (fail closed): JWT-подпись по ключам AS (JWKS, полученным по HTTPS/loopback из trusted `jwksUri` или метаданных AS), allowlist алгоритмов (без `none`/симметричных неожиданных alg), `iss` из доверенного AS, `aud`/resource соответствует настроенному `resource`/`audience`, `exp`/`nbf`/`iat` с ограниченным clock skew, обязательные `requiredScopes`, корректные типы claims, а также **обязательное совпадение `iss` и `sub` с явно разрешённой парой `allowedSubjects`**. Валидный токен чужой личности, невалидный, просроченный, чужой audience, unsigned или неподдерживаемый токен — `401` с `WWW-Authenticate` (без утечки токена/деталей ключей в тело); нехватка scope — `403` с `insufficient_scope`.
 - JWKS кэшируется с TTL и ограниченным размером; обновление по неизвестному `kid` ограничено по частоте; fetch имеет timeout/abort и не следует редиректам; ошибки AS/JWKS не превращаются в успешную авторизацию. Opaque-токены в первом варианте не принимаются (introspection требует отдельного согласования и credentials), только проверяемые JWT.
-- Новые инфраструктурные зависимости и внешние сервисы не добавляются без согласования. Для проверки JWT/JWKS предпочтительна проверенная библиотека (кандидат — `jose`), решение о её добавлении принимается отдельно; до этого OAuth-контракт остаётся RED-дизайном и не подменяется самодельной криптографией.
-- OAuth-тесты: конфиг-валидация режима, Protected Resource Metadata, `WWW-Authenticate`/`401` без токена, отказ malformed/`alg:none`/unsigned/просроченного/чужого audience/неверной подписи, отсутствие AS-эндпоинтов. Для криптографических тестов используется локальный mock JWKS/AS только в тестах, без реальных внешних зависимостей.
+- Добавлена согласованная зависимость `jose` 6.3.1 (ESM, совместимость с Node 20/26 проверяется CI); собственный JWT/JWKS-код не пишется. Новые инфраструктурные зависимости и внешние сервисы не добавляются без согласования.
+- OAuth-тесты: конфиг-валидация режима и `allowedSubjects`, Protected Resource Metadata, `WWW-Authenticate`/`401` без токена, успешная авторизация разрешённой личности, отказ чужой личности, неверной подписи/issuer/audience, истёкшего токена, нехватки scope и malformed/`alg:none`/unsigned токенов, отсутствие AS-эндпоинтов. Используется локальный mock JWKS с реальной подписью `jose`, без внешних зависимостей.
 
 ### 4.3. MCP-транспорт и ограничения
 
@@ -183,6 +187,6 @@
 Оставшиеся неопределённости:
 
 1. **Реальная совместимость OAuth-потока с целевым ChatGPT и выбор внешнего AS.** Gateway проектируется независимым от AS (RFC 9728/8707, JWT/JWKS); конкретный AS и поведение custom connector проверяются на реальном UI/аккаунте позже. Это остаётся релизным блокером A3/A9; собственный Authorization Server не реализуется.
-2. **Проверенная библиотека для JWT/JWKS.** Предпочтительна vetted-библиотека (кандидат `jose`), но её добавление требует отдельного согласования; до этого OAuth остаётся дизайном и RED-контрактом, самодельная криптография не добавляется.
+2. **Проверенная библиотека для JWT/JWKS.** Согласован `jose` 6.3.1; совместимость с Node 20/26 подтверждается CI-матрицей. Самодельная криптография не используется.
 3. **Формат project-relative scope API и тесты файловых путей.** Точные имена функций не фиксируются SPEC; после согласования дизайна первый RED-цикл реализации scope добавит тесты на traversal/symlink/junction/удалённые файлы до кода.
 4. **Детали проверки Windows ACL в CI.** Алгоритм фиксирован (SID, `icacls`, проверка через `Get-Acl`, fail closed); конкретная реализация обёрток должна быть подтверждена на Windows CI без elevation и без локализационно-зависимого парсинга имён.

@@ -58,6 +58,7 @@ export type OpencodeDiff = Record<string, unknown> & {
 export type OpencodeStatus = Record<string, unknown>;
 
 export type ToolResult<T extends JsonValue = JsonValue> = {
+  isError?: boolean;
   structuredContent: T;
   content: Array<{ type: "text"; text: string }>;
 };

@@ -56,7 +56,7 @@ Fixtures проверены локально на соответствие subse
 ## 5. Что подготовлено на этапе 0
 
 - `tsconfig.test.json` и скрипт `pnpm run typecheck:test`: отдельная проверка типов тестов и `vitest.config.ts`.
-- `tests/setup/isolated-env.ts`: на каждый тестовый файл создаётся временный `HOME`/`USERPROFILE`, `APPDATA`/`LOCALAPPDATA`, XDG-каталоги и `OPENCODE_BRIDGE_STATE_DIR`; переменные конфигурации Bridge очищаются и восстанавливаются после тестов. `vitest.config.ts` подключает setup и увеличивает timeout для CLI-тестов.
+- `tests/setup/isolated-env.ts`: на каждый тестовый файл создаётся временный `HOME`/`USERPROFILE`, `APPDATA`/`LOCALAPPDATA`, XDG-каталоги; переменные конфигурации Bridge очищаются и восстанавливаются после тестов. На этапе 1 устаревшая `OPENCODE_BRIDGE_STATE_DIR` удалена: новый конфиг должен отклонять legacy-переменные. `vitest.config.ts` подключает setup и увеличивает timeout для CLI-тестов.
 - `tests/helpers/opencode-v2-mock.ts` и `tests/contracts/opencode-v2-fixtures.test.ts`: fixture-backed mock OpenCode v2 и проверка закреплённых контрактных данных.
 - `.github/workflows/ci.yml`: typecheck production/test, test, build на трёх ОС и Node 20/26.
 - `validate` теперь включает `typecheck:test` перед тестами.
@@ -69,14 +69,14 @@ Fixtures проверены локально на соответствие subse
 
 ## 6. Известные регрессии, зафиксированные тестами
 
-В `tests/regressions/baseline-regressions.test.ts` четыре теста помечены `it.fails` как ожидаемо падающие characterization-тесты текущего HEAD:
+В `tests/regressions/baseline-regressions.test.ts` на этапе 0 четыре теста были помечены `it.fails`. На этапе 1 исправленные регрессии преобразованы в обычные тесты/покрыты новыми stage1-тестами (Windows drive/JSON config, `..`-имена, отсутствие ложного `installed`, `isError`), а устаревшие ожидания заменены согласно согласованному перечню; `.fails` в наборе не осталось.
 
-1. Windows drive-letter пути в списке `--allowed-roots` (только Windows; на POSIX skip).
-2. Отказ `validateRepoPath` для дочернего каталога с именем, начинающимся с `..`.
-3. `checkOpencodeCli` сообщает `installed: true` при отсутствии CLI.
-4. `safeTool` не выставляет MCP `isError: true`.
+Исторические описания ниже относятся к моменту этапа 0:
 
-Это не исправление поведения и не ослабление проверок: тесты фиксируют известные дефекты до этапа 1. После исправления на этапе 1 соответствующий тест станет неожиданно проходящим и должен быть переведён в обычный тест с удалением `.fails`.
+1. Windows drive-letter пути в списке `--allowed-roots` (заменено JSON-реестром проектов).
+2. Отказ `validateRepoPath` для дочернего каталога с именем, начинающимся с `..` (исправлено).
+3. `checkOpencodeCli` сообщает `installed: true` при отсутствии CLI (legacy CLI-диагностика выведена из активного потока).
+4. `safeTool` не выставляет MCP `isError: true` (исправлено).
 
 ## 7. Перечень старых ожиданий, которые законно заменяются (на согласование)
 
@@ -104,7 +104,7 @@ Fixtures проверены локально на соответствие subse
 |---|---|
 | `pnpm run typecheck` | exit 0 |
 | `pnpm run typecheck:test` | exit 0 |
-| `pnpm test` | exit 0: 9 files, 18 passed, 4 expected fail (22 tests) |
+| `pnpm test` (на момент этапа 0) | exit 0: 9 files, 18 passed, 4 expected fail (22 tests) |
 | `pnpm run build` | exit 0 |
 
 Ограничения этапа 0:

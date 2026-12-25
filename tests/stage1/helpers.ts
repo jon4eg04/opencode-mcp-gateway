@@ -10,10 +10,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { OpencodeProcessManager } from "../../src/opencode/process.js";
-import { StateStore } from "../../src/state/store.js";
+import { createProtectedFile } from "../../src/security/secure-file.js";
 import { startHttpServer } from "../../src/server/http.js";
-import type { BridgeConfig } from "../../src/types.js";
 import { fixturePath } from "../helpers/opencode-v2-mock.js";
 
 export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -54,6 +52,12 @@ export async function makeProjectDir(root: string, name = "project"): Promise<st
 }
 
 export async function writeJson(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await rm(path, { force: true });
+  await createProtectedFile(path, JSON.stringify(value, null, 2) + "\n");
+}
+
+export async function writeUnprotectedJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, JSON.stringify(value, null, 2) + "\n", "utf8");
 }
@@ -243,6 +247,8 @@ export type TestGatewayConfig = {
     authorizationServers?: string[];
     audience?: string;
     requiredScopes?: string[];
+    allowedSubjects?: Array<{ issuer: string; subject: string }>;
+    jwksUri?: string;
   };
   projects: FixtureProject[];
   instructions: {
@@ -317,12 +323,7 @@ export type TestServer = {
 };
 
 export async function startTestServer(config: TestGatewayConfig): Promise<TestServer> {
-  const legacyConfig = config as unknown as BridgeConfig;
-  const runtime = {
-    config: legacyConfig,
-    processManager: new OpencodeProcessManager(legacyConfig),
-    state: new StateStore(config.stateDir)
-  } as unknown as Parameters<typeof startHttpServer>[0];
+  const runtime = { config } as unknown as Parameters<typeof startHttpServer>[0];
   const httpServer = await startHttpServer(runtime);
   const address = httpServer.address();
   const port = typeof address === "object" && address ? address.port : config.port;
@@ -438,7 +439,7 @@ export async function readWindowsAcl(path: string): Promise<WindowsAcl> {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "$a = Get-Acl -LiteralPath $env:ACL_PROBE_PATH",
-    "$rules = @($a.Access | ForEach-Object { [pscustomobject]@{ type = $_.AccessControlType.ToString(); sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; rights = $_.FileSystemRights.ToString(); inherited = $_.IsInherited } })",
+    "$rules = @($a.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
     "[pscustomobject]@{ protected = $a.AreAccessRulesProtected; ownerSid = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
   ].join("; ");
   const { stdout } = await execFileAsync(

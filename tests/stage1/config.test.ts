@@ -12,6 +12,7 @@ import {
   makeTempDir,
   validConfigObject,
   writeJson,
+  writeUnprotectedJson,
   type FixtureProject
 } from "./helpers.js";
 
@@ -130,7 +131,9 @@ describe("stage 1 configuration", () => {
         resource: "http://127.0.0.1:8787/mcp",
         authorizationServers: ["https://auth.example"],
         audience: "http://127.0.0.1:8787/mcp",
-        requiredScopes: ["gateway.use"]
+        requiredScopes: ["gateway.use"],
+        allowedSubjects: [{ issuer: "https://auth.example", subject: "owner-1" }],
+        jwksUri: "http://127.0.0.1:8787/.well-known/jwks.json"
       }
     });
 
@@ -140,7 +143,8 @@ describe("stage 1 configuration", () => {
       resource: "http://127.0.0.1:8787/mcp",
       authorizationServers: ["https://auth.example"],
       audience: "http://127.0.0.1:8787/mcp",
-      requiredScopes: ["gateway.use"]
+      requiredScopes: ["gateway.use"],
+      allowedSubjects: [{ issuer: "https://auth.example", subject: "owner-1" }]
     });
     expect(config.auth?.token).toBeUndefined();
   });
@@ -172,10 +176,32 @@ describe("stage 1 configuration", () => {
       auth: {
         mode: "oauth2",
         resource: "http://gateway.example/mcp",
-        authorizationServers: ["https://auth.example"]
+        authorizationServers: ["https://auth.example"],
+        allowedSubjects: [{ issuer: "https://auth.example", subject: "owner-1" }]
       }
     });
     expect(() => loadConfig(["--config", insecureResourcePath])).toThrow(/https|resource|oauth/i);
+
+    const missingIdentityPath = join(root, "oauth-missing-identity.json");
+    await writeJson(missingIdentityPath, {
+      ...base,
+      auth: {
+        mode: "oauth2",
+        resource: "http://127.0.0.1:8787/mcp",
+        authorizationServers: ["https://auth.example"]
+      }
+    });
+    expect(() => loadConfig(["--config", missingIdentityPath])).toThrow(/identity|subject|allowed/i);
+  });
+
+  it("rejects using a config file that is not privately protected", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "gateway.config.json");
+    await writeUnprotectedJson(configPath, validConfigObject({ projectDir }));
+    // Default file creation leaves inherited/unprotected permissions on both supported platforms.
+
+    expect(() => loadConfig(["--config", configPath])).toThrow(/permission|acl|private|protect/i);
   });
 
   it("rejects a config with no projects", async () => {
@@ -276,6 +302,9 @@ describe("stage 1 configuration", () => {
     await writeJson(configPath, validConfigObject({ projectDir }));
 
     vi.stubEnv("OPENCODE_BRIDGE_TOKEN", "legacy-token-sentinel");
+    expect(() => loadConfig(["--config", configPath])).toThrow(/migrat|legacy|OPENCODE_BRIDGE/i);
+    vi.stubEnv("OPENCODE_BRIDGE_TOKEN", "");
+    vi.stubEnv("OPENCODE_BRIDGE_STATE_DIR", join(root, "legacy-state"));
     expect(() => loadConfig(["--config", configPath])).toThrow(/migrat|legacy|OPENCODE_BRIDGE/i);
     vi.unstubAllEnvs();
     vi.stubEnv("OPENCODE_SERVER_PASSWORD", BACKEND_PASSWORD);

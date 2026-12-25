@@ -123,6 +123,54 @@ describe("stage 1 CLI lifecycle", () => {
     expect(result.stdout + result.stderr).toMatch(/exists|force|overwrite/i);
   });
 
+  it("init --force safely replaces a protected config and keeps it protected", async () => {
+    const root = await tempDir();
+    const work = join(root, "work");
+    await mkdir(work, { recursive: true });
+    const configPath = join(work, "gateway.config.json");
+
+    const first = await runCli(["init", "--config", configPath], { cwd: work });
+    expect(first.timedOut).toBe(false);
+    expect(first.code).toBe(0);
+    expect(existsSync(configPath)).toBe(true);
+    if (!existsSync(configPath)) return;
+    const firstParsed = JSON.parse(await readFile(configPath, "utf8")) as {
+      auth?: { token?: string };
+    };
+
+    const second = await runCli(["init", "--config", configPath, "--force"], { cwd: work });
+    expect(second.timedOut).toBe(false);
+    expect(second.code).toBe(0);
+    const secondParsed = JSON.parse(await readFile(configPath, "utf8")) as {
+      auth?: { token?: string };
+    };
+    expect(secondParsed.auth?.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(secondParsed.auth?.token).not.toBe(firstParsed.auth?.token);
+    if (process.platform !== "win32") {
+      expect((await stat(configPath)).mode & 0o077).toBe(0);
+    } else {
+      const acl = await readWindowsAcl(configPath);
+      expect(acl.protected).toBe(true);
+      expect(acl.rules).toHaveLength(1);
+    }
+  });
+
+  it("init --force refuses to overwrite an existing unprotected config", async () => {
+    const root = await tempDir();
+    const work = join(root, "work");
+    await mkdir(work, { recursive: true });
+    const configPath = join(work, "gateway.config.json");
+    const sentinel = '{"sentinel":true}\n';
+    await writeFile(configPath, sentinel, "utf8");
+
+    const result = await runCli(["init", "--config", configPath, "--force"], { cwd: work });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.code).not.toBe(0);
+    expect(await readFile(configPath, "utf8")).toBe(sentinel);
+    expect(result.stdout + result.stderr).toMatch(/acl|private|protect|permission|force/i);
+  });
+
   it("doctor validates config, probes backend info and redacts secrets", async () => {
     const root = await tempDir();
     const projectDir = await makeProjectDir(root);

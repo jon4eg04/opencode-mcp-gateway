@@ -1,3 +1,4 @@
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -164,7 +165,8 @@ describe("stage 1 MCP transport and auth", () => {
       resource,
       authorizationServers: ["https://auth.example"],
       audience: resource,
-      requiredScopes: ["gateway.use"]
+      requiredScopes: ["gateway.use"],
+      allowedSubjects: [{ issuer: "https://auth.example", subject: "owner-1" }]
     };
     const server = await startTestServer(config);
     try {
@@ -355,6 +357,135 @@ describe("stage 1 MCP transport and auth", () => {
         body: initializeBody(150 * 1024)
       });
       expect(large.status).toBe(200);
+
+      const tooLarge = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody(300 * 1024)
+      });
+      expect(tooLarge.status).toBe(413);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("rejects untrusted Origin headers and accepts an allowed loopback Origin", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const evil = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          origin: "https://evil.example",
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(evil.status).toBe(403);
+
+      const allowed = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          origin: `http://127.0.0.1:${server.port}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(allowed.status).toBe(200);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("rejects a JSON request body over the 256 KiB limit with 413", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const oversized = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody(300 * 1024)
+      });
+      expect(oversized.status).toBe(413);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("limits concurrent MCP requests to 16 with a deterministic 503", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    const held: Array<{ destroy: () => void }> = [];
+    try {
+      for (let i = 0; i < 16; i += 1) {
+        const body = initializeBody();
+        const req = httpRequest({
+          host: "127.0.0.1",
+          port: server.port,
+          path: "/mcp",
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${VALID_TOKEN}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "content-length": String(Buffer.byteLength(body))
+          }
+        });
+        req.on("error", () => undefined);
+        held.push({ destroy: () => req.destroy() });
+        await new Promise<void>((resolve, reject) => {
+          req.once("error", reject);
+          req.flushHeaders();
+          req.write(body.slice(0, 8));
+          setTimeout(resolve, 25);
+        });
+      }
+
+      const seventeenth = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(seventeenth.status).toBe(503);
+    } finally {
+      for (const request of held) request.destroy();
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("does not add process signal listeners per HTTP server instance", async () => {
+    const beforeSigint = process.listenerCount("SIGINT");
+    const beforeSigterm = process.listenerCount("SIGTERM");
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      expect(process.listenerCount("SIGINT")).toBe(beforeSigint);
+      expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
     } finally {
       await server.close();
       await base.mock.close();

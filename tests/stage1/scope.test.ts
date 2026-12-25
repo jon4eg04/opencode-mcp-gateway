@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { ProjectRegistry } from "../../src/security/projects.js";
 import { validateRepoPath } from "../../src/security/paths.js";
 
 describe("stage 1 scope path characterization", () => {
@@ -13,6 +14,43 @@ describe("stage 1 scope path characterization", () => {
       await expect(validateRepoPath(child, [root])).resolves.toBe(await realpath(child));
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves project-relative paths and rejects absolute, traversal and linked escapes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "stage1-registry-"));
+    const outside = await mkdtemp(join(tmpdir(), "stage1-registry-out-"));
+    const project = await realpath(root);
+    const registry = new ProjectRegistry([{ id: "p", name: "P", directory: project }]);
+    try {
+      await mkdir(join(root, "src"), { recursive: true });
+      await mkdir(join(root, "..cache"), { recursive: true });
+      const resolved = registry.resolveRelativePath("p", "src/deleted-file.ts");
+      expect(resolved).toBe(join(project, "src", "deleted-file.ts"));
+      expect(registry.resolveRelativePath("p", "..cache/file.txt")).toBe(
+        join(project, "..cache", "file.txt")
+      );
+
+      for (const unsafe of [
+        "../outside",
+        "src/../../outside",
+        "/etc/passwd",
+        "C:\\Windows\\System32\\drivers\\etc\\hosts",
+        "\\\\server\\share\\file",
+        "",
+        "src//file",
+        "src/../file"
+      ]) {
+        expect(() => registry.resolveRelativePath("p", unsafe), unsafe).toThrow();
+      }
+
+      await symlink(outside, join(root, "escape-link"), process.platform === "win32" ? "junction" : "dir");
+      expect(() => registry.resolveRelativePath("p", "escape-link/secret.txt")).toThrow(
+        /link|escapes/i
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
     }
   });
 
