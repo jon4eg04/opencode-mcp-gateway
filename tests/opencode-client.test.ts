@@ -157,7 +157,6 @@ describe("OpenCode v2 typed client", () => {
       "findFiles",
       "fileStatus",
       "vcs",
-      "listAgents",
       "listCommands",
       "listProviders",
       "getProviderAuthMethods",

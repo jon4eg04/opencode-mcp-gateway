@@ -419,6 +419,118 @@ const formInfoSchema = z
 const formEnvelopeSchema = z.object({ data: z.array(formInfoSchema) }).strict();
 const interruptResponseSchema = z.object({ interrupted: z.boolean() }).strict();
 
+const modelVariantSchema = z
+  .object({
+    id: z.string(),
+    settings: z.record(z.string(), z.unknown()).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    body: z.record(z.string(), z.unknown()).optional()
+  })
+  .strict();
+const modelInfoSchema = z
+  .object({
+    id: z.string(),
+    modelID: z.string(),
+    providerID: z.string(),
+    canonical: z.string().optional(),
+    type: z.string().optional(),
+    family: z.string().optional(),
+    name: z.string(),
+    compatibility: z.unknown().optional(),
+    package: z.string().optional(),
+    realtime: z.unknown().optional(),
+    settings: z.record(z.string(), z.unknown()).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    body: z.record(z.string(), z.unknown()).optional(),
+    capabilities: z
+      .object({
+        tools: z.boolean(),
+        input: z.array(z.string()),
+        output: z.array(z.string()),
+        temperature: z.boolean().optional(),
+        freeform: z.array(z.unknown()).optional()
+      })
+      .strict(),
+    variants: z.array(modelVariantSchema),
+    experimental: z.record(z.string(), z.unknown()).optional(),
+    time: z.object({ released: z.number() }).strict(),
+    cost: z.array(z.unknown()),
+    status: z.enum(["alpha", "beta", "deprecated", "active"]),
+    enabled: z.boolean(),
+    limit: z
+      .object({
+        context: z.number(),
+        output: z.number(),
+        input: z.number().optional()
+      })
+      .strict()
+  })
+  .strict();
+const modelListEnvelopeSchema = z
+  .object({
+    location: locationRefSchema,
+    data: z.array(modelInfoSchema)
+  })
+  .strict();
+
+const agentInfoSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    model: modelRefSchema.optional(),
+    request: z.record(z.string(), z.unknown()),
+    system: z.string().optional(),
+    instructions: z
+      .union([
+        z.string(),
+        z
+          .object({
+            selected: z.string(),
+            unselected: z.string()
+          })
+          .strict()
+      ])
+      .optional(),
+    description: z.string().optional(),
+    mode: z.enum(["subagent", "primary", "all"]),
+    hidden: z.boolean(),
+    color: z.unknown().optional(),
+    steps: z.number().optional(),
+    permissions: z.array(permissionRuleSchema)
+  })
+  .strict();
+const agentListEnvelopeSchema = z
+  .object({
+    location: locationRefSchema,
+    data: z.array(agentInfoSchema)
+  })
+  .strict();
+
+export type OpencodeModelInfo = z.infer<typeof modelInfoSchema>;
+export type OpencodeAgentInfo = z.infer<typeof agentInfoSchema>;
+
+export type OpencodePermissionItem = {
+  id: string;
+  sessionID: string;
+  action: string;
+  resources: string[];
+  message: string | null;
+  detailsOmitted: boolean;
+};
+
+export type OpencodeFormItem = {
+  id: string;
+  sessionID: string;
+  title: string;
+  fields: Array<{
+    key: string;
+    label: string;
+    type: string;
+    required: boolean;
+  }>;
+  detailsOmitted: boolean;
+};
+
 export type OpencodeInboxUser = {
   id: string;
   sessionID: string;
@@ -471,6 +583,8 @@ export type OpencodeCreateSessionInput = {
   title?: string;
   location: { directory: string };
   metadata?: Record<string, unknown>;
+  agent?: string;
+  model?: { providerID: string; id: string; variant?: string };
   permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
 };
 
@@ -763,6 +877,16 @@ export class OpencodeClient {
       id: input.id,
       ...(input.title !== undefined ? { title: input.title } : {}),
       location: { directory: input.location.directory },
+      ...(input.agent !== undefined ? { agent: input.agent } : {}),
+      ...(input.model !== undefined
+        ? {
+            model: {
+              providerID: input.model.providerID,
+              id: input.model.id,
+              ...(input.model.variant !== undefined ? { variant: input.model.variant } : {})
+            }
+          }
+        : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
       ...(input.permissions !== undefined ? { permissions: input.permissions } : {})
     };
@@ -924,10 +1048,10 @@ export class OpencodeClient {
     return Object.keys(result.data).sort();
   }
 
-  async listPermissionIds(
+  async listPermissions(
     sessionId: string,
     context: OpencodeCallContext = {}
-  ): Promise<string[]> {
+  ): Promise<OpencodePermissionItem[]> {
     const result = await this.request({
       method: "GET",
       path: `/api/session/${encodeURIComponent(sessionId)}/permission`,
@@ -935,13 +1059,23 @@ export class OpencodeClient {
       ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => permissionEnvelopeSchema.parse(value)
     });
-    return result.data.map((item) => item.id);
+    return result.data.map((item) => ({
+      id: item.id,
+      sessionID: item.sessionID,
+      action: item.action,
+      resources: [...item.resources],
+      message: item.message ?? null,
+      detailsOmitted:
+        item.save !== undefined ||
+        item.metadata !== undefined ||
+        item.source !== undefined
+    }));
   }
 
-  async listFormIds(
+  async listForms(
     sessionId: string,
     context: OpencodeCallContext = {}
-  ): Promise<string[]> {
+  ): Promise<OpencodeFormItem[]> {
     const result = await this.request({
       method: "GET",
       path: `/api/session/${encodeURIComponent(sessionId)}/form`,
@@ -949,7 +1083,101 @@ export class OpencodeClient {
       ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => formEnvelopeSchema.parse(value)
     });
-    return result.data.map((item) => item.id);
+    return result.data.map((form) => {
+      let detailsOmitted = form.metadata !== undefined;
+      const safeFieldKeys = new Set(["key", "title", "type", "required"]);
+      const fields = form.fields.map((rawField) => {
+        if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) {
+          throw clientError("PROTOCOL", "OpenCode backend returned an invalid form field");
+        }
+        const field = rawField as Record<string, unknown>;
+        if (
+          Object.keys(field).some((key) => !safeFieldKeys.has(key))
+        ) {
+          detailsOmitted = true;
+        }
+        if (typeof field.key !== "string" || typeof field.type !== "string") {
+          throw clientError("PROTOCOL", "OpenCode backend returned an invalid form field");
+        }
+        return {
+          key: field.key,
+          label: typeof field.title === "string" ? field.title : field.key,
+          type: field.type,
+          required: field.required === true
+        };
+      });
+      return {
+        id: form.id,
+        sessionID: form.sessionID,
+        title: form.title,
+        fields,
+        detailsOmitted
+      };
+    });
+  }
+
+  async listModels(
+    directory: string,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeModelInfo[]> {
+    const result = await this.request({
+      method: "GET",
+      path: "/api/model",
+      location: directory,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => modelListEnvelopeSchema.parse(value)
+    });
+    return result.data;
+  }
+
+  async listAgents(
+    directory: string,
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeAgentInfo[]> {
+    const result = await this.request({
+      method: "GET",
+      path: "/api/agent",
+      location: directory,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => agentListEnvelopeSchema.parse(value)
+    });
+    return result.data;
+  }
+
+  async switchSessionModel(
+    sessionId: string,
+    model: { providerID: string; id: string; variant?: string },
+    context: OpencodeCallContext = {}
+  ): Promise<void> {
+    await this.request({
+      method: "POST",
+      path: `/api/session/${encodeURIComponent(sessionId)}/model`,
+      body: {
+        model: {
+          providerID: model.providerID,
+          id: model.id,
+          ...(model.variant !== undefined ? { variant: model.variant } : {})
+        }
+      },
+      expectStatus: 204,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {})
+    });
+  }
+
+  async switchSessionAgent(
+    sessionId: string,
+    agent: string,
+    context: OpencodeCallContext = {}
+  ): Promise<void> {
+    await this.request({
+      method: "POST",
+      path: `/api/session/${encodeURIComponent(sessionId)}/agent`,
+      body: { agent },
+      expectStatus: 204,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {})
+    });
   }
 
   async interruptSession(

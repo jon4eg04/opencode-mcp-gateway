@@ -55,12 +55,21 @@ export type ParsedCliOptions = {
   force?: boolean;
 };
 
+const projectPermissionRuleSchema = z
+  .object({
+    action: z.string(),
+    resource: z.string(),
+    effect: z.enum(["allow", "deny", "ask"])
+  })
+  .strict();
+
 const projectSchema = z
   .object({
     id: z.string(),
     name: z.string(),
     directory: z.string(),
-    allowedSessionIds: z.array(z.string()).optional()
+    allowedSessionIds: z.array(z.string()).optional(),
+    permissions: z.array(projectPermissionRuleSchema).optional()
   })
   .strict();
 

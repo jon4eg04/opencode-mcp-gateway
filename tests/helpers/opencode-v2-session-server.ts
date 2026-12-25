@@ -91,6 +91,15 @@ type Behavior = {
   promptDelayMs?: number;
   promptResponseSessionMismatch?: boolean;
   promptResponseIdMismatch?: boolean;
+  persistentMessageCursor?: boolean;
+  switchModelDelayMs?: number;
+  ignoreSwitchModel?: boolean;
+  failSwitchModelStatus?: number;
+  commitThenFailSwitchModelStatus?: number;
+  switchAgentDelayMs?: number;
+  ignoreSwitchAgent?: boolean;
+  failSwitchAgentStatus?: number;
+  commitThenFailSwitchAgentStatus?: number;
   onRequest?: (
     method: string,
     pathname: string,
@@ -116,6 +125,8 @@ export type CompleteTurnOptions = {
 export type SessionBackend = {
   url: string;
   sessions: BackendSession[];
+  models: Array<Record<string, any>>;
+  agents: Array<Record<string, any>>;
   locationSwitches: Map<string, LocationSwitchEvent[]>;
   historyMessages: Map<string, BackendMessage[]>;
   inboxItems: Map<string, BackendInboxUserItem[]>;
@@ -125,6 +136,8 @@ export type SessionBackend = {
   requests: RecordedBackendRequest[];
   behavior: Behavior;
   seedSession: (session: Partial<BackendSession> & { id: string; directory: string }) => BackendSession;
+  seedModel: (model: Record<string, any>) => void;
+  seedAgent: (agent: Record<string, any>) => void;
   seedLocationSwitches: (sessionId: string, events: LocationSwitchEvent[]) => void;
   seedHistoryMessage: (sessionId: string, message: BackendMessage) => void;
   seedInboxItem: (sessionId: string, item: BackendInboxUserItem) => void;
@@ -183,6 +196,119 @@ export async function startSessionBackend(
   const expectedAuth = `Basic ${Buffer.from(`opencode:${password}`, "utf8").toString("base64")}`;
   const requests: RecordedBackendRequest[] = [];
   const sessions: BackendSession[] = [];
+  const models: Array<Record<string, any>> = [
+    {
+      id: "fixture-model",
+      modelID: "fixture-model",
+      providerID: "fixture-provider",
+      type: "chat",
+      family: "fixture",
+      name: "Fixture Model",
+      package: "fixture-provider-package-secret",
+      settings: { apiKey: "MODEL_SETTINGS_SENTINEL" },
+      headers: { Authorization: "Bearer MODEL_HEADER_SENTINEL" },
+      capabilities: { tools: true, input: ["text"], output: ["text"], temperature: false },
+      variants: [{ id: "low" }, { id: "high" }],
+      experimental: {},
+      time: { released: 1700000000000 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: { context: 100000, output: 10000 }
+    },
+    {
+      id: "fixture-alt-model",
+      modelID: "fixture-alt-model",
+      providerID: "fixture-provider",
+      type: "chat",
+      family: "fixture",
+      name: "Alternate Fixture Model",
+      package: "fixture-provider-package-secret",
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      variants: [{ id: "fast" }],
+      time: { released: 1700000001000 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: { context: 200000, output: 20000 }
+    },
+    {
+      id: "fixture-disabled-model",
+      modelID: "fixture-disabled-model",
+      providerID: "fixture-provider",
+      type: "chat",
+      family: "fixture",
+      name: "Disabled Fixture Model",
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      variants: [],
+      time: { released: 1700000002000 },
+      cost: [],
+      status: "active",
+      enabled: false,
+      limit: { context: 100000, output: 10000 }
+    },
+    {
+      id: "fixture-deprecated-model",
+      modelID: "fixture-deprecated-model",
+      providerID: "fixture-provider",
+      type: "chat",
+      family: "fixture",
+      name: "Deprecated Fixture Model",
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      variants: [],
+      time: { released: 1700000003000 },
+      cost: [],
+      status: "deprecated",
+      enabled: true,
+      limit: { context: 100000, output: 10000 }
+    }
+  ];
+  const agents: Array<Record<string, any>> = [
+    {
+      id: "build",
+      name: "Build",
+      description: "Fixture build agent",
+      request: { apiKey: "AGENT_REQUEST_SENTINEL" },
+      system: "AGENT_SYSTEM_SENTINEL",
+      instructions: {
+        selected: "AGENT_SELECTED_SENTINEL",
+        unselected: "AGENT_UNSELECTED_SENTINEL"
+      },
+      mode: "primary",
+      hidden: false,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }]
+    },
+    {
+      id: "plan",
+      name: "Plan",
+      description: "Fixture plan agent",
+      request: {},
+      mode: "primary",
+      hidden: false,
+      permissions: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "edit", resource: "PLAN_PERMISSION_SENTINEL", effect: "deny" }
+      ]
+    },
+    {
+      id: "explore",
+      name: "Explore",
+      description: "Fixture explore subagent",
+      request: {},
+      mode: "subagent",
+      hidden: false,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }]
+    },
+    {
+      id: "title",
+      name: "Title",
+      description: "Fixture hidden agent",
+      request: {},
+      mode: "primary",
+      hidden: true,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }]
+    }
+  ];
   const locationSwitches = new Map<string, LocationSwitchEvent[]>();
   const historyMessages = new Map<string, BackendMessage[]>();
   const inboxItems = new Map<string, BackendInboxUserItem[]>();
@@ -211,6 +337,11 @@ export async function startSessionBackend(
     if (existingIndex >= 0) sessions[existingIndex] = session;
     else sessions.push(session);
     return session;
+  };
+
+  const projectDirectoryFallback = (): string => {
+    const directory = sessions[0]?.location.directory;
+    return directory ?? "/workspace/example-project";
   };
 
   const filterKey = (directory: string, search: string, limit: number): string =>
@@ -341,6 +472,8 @@ export async function startSessionBackend(
         location?: { directory?: unknown };
         metadata?: unknown;
         permissions?: unknown;
+        agent?: unknown;
+        model?: unknown;
       };
       const id = typeof payload.id === "string" ? payload.id : `ses_${randomBytes(8).toString("hex")}`;
       let session = sessions.find((item) => item.id === id);
@@ -364,6 +497,21 @@ export async function startSessionBackend(
                   resource: string;
                   effect: string;
                 }>
+              }
+            : {}),
+          ...(typeof payload.agent === "string" ? { agent: payload.agent } : {}),
+          ...(payload.model &&
+          typeof payload.model === "object" &&
+          typeof (payload.model as { providerID?: unknown }).providerID === "string" &&
+          typeof (payload.model as { id?: unknown }).id === "string"
+            ? {
+                model: {
+                  providerID: (payload.model as { providerID: string }).providerID,
+                  id: (payload.model as { id: string }).id,
+                  ...(typeof (payload.model as { variant?: unknown }).variant === "string"
+                    ? { variant: (payload.model as { variant: string }).variant }
+                    : {})
+                }
               }
             : {}),
           time: { created: clock, updated: clock + 100 }
@@ -431,6 +579,18 @@ export async function startSessionBackend(
         return;
       }
       sendJson(res, 200, { data, cursor: { previous: null, next } });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/model") {
+      const directory = query["location[directory]"] ?? projectDirectoryFallback();
+      sendJson(res, 200, { location: { directory }, data: structuredClone(models) });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/agent") {
+      const directory = query["location[directory]"] ?? projectDirectoryFallback();
+      sendJson(res, 200, { location: { directory }, data: structuredClone(agents) });
       return;
     }
 
@@ -531,6 +691,79 @@ export async function startSessionBackend(
             : {})
         }
       });
+      return;
+    }
+
+    const switchModelRoute = pathname.match(/^\/api\/session\/([^/]+)\/model$/);
+    if (method === "POST" && switchModelRoute) {
+      if (behavior.switchModelDelayMs && behavior.switchModelDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, behavior.switchModelDelayMs));
+      }
+      if (behavior.failSwitchModelStatus) {
+        sendJson(res, behavior.failSwitchModelStatus, { error: "switch_model_failed" });
+        return;
+      }
+      const sessionId = decodeURIComponent(switchModelRoute[1] ?? "");
+      const session = sessions.find((item) => item.id === sessionId);
+      if (!session) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      const payload = (body ?? {}) as { model?: { providerID?: unknown; id?: unknown; variant?: unknown } };
+      const modelRef = payload.model;
+      if (
+        !modelRef ||
+        typeof modelRef.providerID !== "string" ||
+        typeof modelRef.id !== "string"
+      ) {
+        sendJson(res, 400, { error: "invalid_model" });
+        return;
+      }
+      if (!behavior.ignoreSwitchModel) {
+        session.model = {
+          providerID: modelRef.providerID,
+          id: modelRef.id,
+          ...(typeof modelRef.variant === "string" ? { variant: modelRef.variant } : {})
+        };
+      }
+      if (behavior.commitThenFailSwitchModelStatus) {
+        sendJson(res, behavior.commitThenFailSwitchModelStatus, { error: "switch_model_uncertain" });
+        return;
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const switchAgentRoute = pathname.match(/^\/api\/session\/([^/]+)\/agent$/);
+    if (method === "POST" && switchAgentRoute) {
+      if (behavior.switchAgentDelayMs && behavior.switchAgentDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, behavior.switchAgentDelayMs));
+      }
+      if (behavior.failSwitchAgentStatus) {
+        sendJson(res, behavior.failSwitchAgentStatus, { error: "switch_agent_failed" });
+        return;
+      }
+      const sessionId = decodeURIComponent(switchAgentRoute[1] ?? "");
+      const session = sessions.find((item) => item.id === sessionId);
+      if (!session) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      const payload = (body ?? {}) as { agent?: unknown };
+      if (typeof payload.agent !== "string") {
+        sendJson(res, 400, { error: "invalid_agent" });
+        return;
+      }
+      if (!behavior.ignoreSwitchAgent) {
+        session.agent = payload.agent;
+      }
+      if (behavior.commitThenFailSwitchAgentStatus) {
+        sendJson(res, behavior.commitThenFailSwitchAgentStatus, { error: "switch_agent_uncertain" });
+        return;
+      }
+      res.writeHead(204);
+      res.end();
       return;
     }
 
@@ -638,7 +871,10 @@ export async function startSessionBackend(
       const page = structuredClone(rows.slice(state.offset, state.offset + state.limit));
       const nextOffset = state.offset + state.limit;
       let next: string | null = null;
-      if (nextOffset < rows.length) {
+      const hasMore = nextOffset < rows.length;
+      const boundaryOnly =
+        behavior.persistentMessageCursor === true && page.length > 0 && !hasMore;
+      if (hasMore || boundaryOnly) {
         cursorCounter += 1;
         next = `native_cursor_msg_${cursorCounter}`;
         messageCursors.set(next, { ...state, offset: nextOffset });
@@ -675,6 +911,8 @@ export async function startSessionBackend(
   return {
     url: `http://127.0.0.1:${port}`,
     sessions,
+    models,
+    agents,
     locationSwitches,
     historyMessages,
     inboxItems,
@@ -684,6 +922,19 @@ export async function startSessionBackend(
     requests,
     behavior,
     seedSession,
+    seedModel: (model) => {
+      const existing = models.findIndex(
+        (item) =>
+          item.id === model.id && item.providerID === model.providerID
+      );
+      if (existing >= 0) models[existing] = structuredClone(model);
+      else models.push(structuredClone(model));
+    },
+    seedAgent: (agent) => {
+      const existing = agents.findIndex((item) => item.id === agent.id);
+      if (existing >= 0) agents[existing] = structuredClone(agent);
+      else agents.push(structuredClone(agent));
+    },
     seedLocationSwitches: (sessionId, events) => {
       locationSwitches.set(
         sessionId,

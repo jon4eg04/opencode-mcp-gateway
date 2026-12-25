@@ -6,8 +6,12 @@ import {
   OPENCODE_RESPONSE_TOO_LARGE_MESSAGE,
   OpencodeClient,
   OpencodeClientError,
+  type OpencodeAgentInfo,
+  type OpencodeFormItem,
   type OpencodeInboxItem,
   type OpencodeMessage,
+  type OpencodeModelInfo,
+  type OpencodePermissionItem,
   type OpencodeSession
 } from "../opencode/client.js";
 import { UserError } from "../errors.js";
@@ -16,6 +20,11 @@ import {
   projectPathKey,
   type ProjectConfig
 } from "../security/projects.js";
+import {
+  effectivePermissionPolicy,
+  permissionPoliciesEqual,
+  type PermissionRule
+} from "../security/permissions.js";
 import {
   MessageCursorStore,
   SessionCursorStore,
@@ -45,9 +54,12 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const SESSION_ID_PATTERN = /^ses[A-Za-z0-9._-]*$/;
 const MESSAGE_ID_PATTERN = /^msg_[A-Za-z0-9._-]+$/;
 const GATEWAY_METADATA_KEY = "opencode-mcp-gateway";
-const GATEWAY_SESSION_POLICY = [
-  { action: "*", resource: "*", effect: "deny" as const }
-];
+const MAX_OPERATOR_VISIBLE_ITEMS = 50;
+const MAX_OPERATOR_VISIBLE_BYTES = 96 * 1024;
+const MAX_PERMISSION_RESOURCES = 20;
+const MAX_PERMISSION_MESSAGE_BYTES = 1024;
+const MAX_FORM_FIELDS = 20;
+const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ABORT_SCOPE_WARNING =
   "Interrupt applies only to execution owned by this OpenCode server process; work in another process, including Desktop, is not affected.";
 
@@ -215,6 +227,93 @@ export type CreateSessionInput = {
   projectId: string;
   title: string;
   requestId: string;
+  agent?: string;
+  model?: { providerID: string; id: string; variant?: string };
+};
+
+export type CapabilitiesInput = { projectId: string };
+export type PublicModel = {
+  id: string;
+  providerID: string;
+  label: string;
+  variants: string[];
+  available: boolean;
+};
+export type PublicAgent = {
+  id: string;
+  label: string;
+  description: string | null;
+  available: boolean;
+};
+export type GetCapabilitiesResult = {
+  projectId: string;
+  models: PublicModel[];
+  agents: PublicAgent[];
+  permissionPolicy: { rules: PermissionRule[] };
+};
+
+export type SetModelInput = {
+  projectId: string;
+  sessionId: string;
+  model: { providerID: string; id: string; variant?: string };
+};
+export type SetModelResult = {
+  projectId: string;
+  sessionId: string;
+  model: { providerID: string; id: string; variant: string | null };
+  changed: boolean;
+  verified: true;
+  reconciled: boolean;
+};
+export type SetAgentInput = { projectId: string; sessionId: string; agent: string };
+export type SetAgentResult = {
+  projectId: string;
+  sessionId: string;
+  agent: PublicAgent;
+  changed: boolean;
+  verified: true;
+  reconciled: boolean;
+};
+export type ListPermissionsInput = { projectId: string; sessionId: string };
+export type PublicPermission = {
+  requestId: string;
+  action: string;
+  resources: string[];
+  message: string | null;
+};
+export type ListPermissionsResult = {
+  projectId: string;
+  sessionId: string;
+  permissions: PublicPermission[];
+  returned: number;
+  truncated: boolean;
+};
+export type ListFormsInput = { projectId: string; sessionId: string };
+export type PublicFormField = {
+  key: string;
+  label: string;
+  type: string;
+  required: boolean;
+};
+export type PublicForm = {
+  formId: string;
+  title: string;
+  fields: PublicFormField[];
+};
+export type ListFormsResult = {
+  projectId: string;
+  sessionId: string;
+  forms: PublicForm[];
+  returned: number;
+  truncated: boolean;
+};
+type ExpectedCreateSession = {
+  nativeId: string;
+  title: string;
+  agent?: string;
+  model?: { providerID: string; id: string; variant?: string };
+  policy: PermissionRule[];
+  fingerprint: string;
 };
 
 export type SessionAccessorOptions = {
@@ -304,15 +403,53 @@ function isGatewayManagedSession(metadata: unknown): boolean {
   return record.managed === true && record.version === 1;
 }
 
-function hasGatewayPermissionPolicy(permissions: OpencodeSession["permissions"]): boolean {
-  if (!Array.isArray(permissions) || permissions.length !== 1) return false;
-  const rule = permissions[0];
-  return (
-    rule !== undefined &&
-    rule.action === "*" &&
-    rule.resource === "*" &&
-    rule.effect === "deny"
-  );
+function gatewaySessionFingerprint(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const marker = (metadata as Record<string, unknown>)[GATEWAY_METADATA_KEY];
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) return null;
+  const fingerprint = (marker as Record<string, unknown>).fingerprint;
+  return typeof fingerprint === "string" && fingerprint.length > 0 ? fingerprint : null;
+}
+
+function createSessionFingerprint(
+  projectId: string,
+  title: string,
+  agent: string | undefined,
+  model: { providerID: string; id: string; variant?: string } | undefined
+): string {
+  const payload = {
+    projectId,
+    title,
+    agent: agent ?? null,
+    model: model
+      ? {
+          providerID: model.providerID,
+          id: model.id,
+          variant: model.variant ?? null
+        }
+      : null
+  };
+  return createHash("sha256")
+    .update(`opencode-mcp-gateway:create-session-fingerprint:v1\0${JSON.stringify(payload)}`, "utf8")
+    .digest("hex");
+}
+
+function isModelAvailable(model: OpencodeModelInfo): boolean {
+  return model.enabled && model.status !== "deprecated";
+}
+
+function isAgentSelectable(agent: OpencodeAgentInfo): boolean {
+  return !agent.hidden && (agent.mode === "primary" || agent.mode === "all");
+}
+
+function modelRefMatches(
+  actual: { providerID: string; id: string; variant?: string } | undefined,
+  expected: { providerID: string; id: string; variant?: string }
+): boolean {
+  if (!actual) return false;
+  if (actual.providerID !== expected.providerID || actual.id !== expected.id) return false;
+  if (expected.variant !== undefined && actual.variant !== expected.variant) return false;
+  return true;
 }
 
 function readIdleOutcome(
@@ -508,10 +645,25 @@ export class SessionAccessor {
           false
         );
       }
+      const agent = input.agent === undefined ? undefined : this.validateAgentId(input.agent);
+      const model =
+        input.model === undefined ? undefined : this.validateModelRefInput(input.model);
+      const policy = effectivePermissionPolicy(project);
 
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
+      if (agent !== undefined) await this.resolveAvailableAgent(project, agent, operation);
+      if (model !== undefined) await this.resolveAvailableModel(project, model, operation);
       const nativeId = nativeSessionId(project.id, input.requestId);
+      const fingerprint = createSessionFingerprint(project.id, title, agent, model);
+      const expected: ExpectedCreateSession = {
+        nativeId,
+        title,
+        ...(agent !== undefined ? { agent } : {}),
+        ...(model !== undefined ? { model } : {}),
+        policy,
+        fingerprint
+      };
       let created: OpencodeSession;
       try {
         created = await this.backend(operation, (deadlineAt) =>
@@ -520,10 +672,16 @@ export class SessionAccessor {
               id: nativeId,
               title,
               location: { directory: project.directory },
+              ...(agent !== undefined ? { agent } : {}),
+              ...(model !== undefined ? { model } : {}),
               metadata: {
-                [GATEWAY_METADATA_KEY]: { managed: true, version: 1 }
+                [GATEWAY_METADATA_KEY]: {
+                  managed: true,
+                  version: 1,
+                  fingerprint
+                }
               },
-              permissions: GATEWAY_SESSION_POLICY.map((rule) => ({ ...rule }))
+              permissions: policy.map((rule) => ({ ...rule }))
             },
             { deadlineAt }
           )
@@ -533,14 +691,14 @@ export class SessionAccessor {
           error instanceof ToolError &&
           (error.code === "TIMEOUT_OR_UNKNOWN" || error.code === "UPSTREAM_UNAVAILABLE")
         ) {
-          const reconciled = await this.reconcileCreate(project, nativeId, title, operation);
+          const reconciled = await this.reconcileCreate(project, expected, operation);
           if (reconciled) {
             return { projectId: project.id, requestId: input.requestId, session: reconciled };
           }
         }
         throw error;
       }
-      const session = await this.validateCreateResult(project, created, nativeId, title, operation);
+      const session = await this.validateCreateResult(project, created, expected, operation);
       return { projectId: project.id, requestId: input.requestId, session };
     } catch (error) {
       throw mapClientError(error);
@@ -619,37 +777,7 @@ export class SessionAccessor {
           };
         }
 
-        const inbox = await this.backend(operation, (deadlineAt) =>
-          this.client.listInbox(input.sessionId, { deadlineAt })
-        );
-        if (inbox.length > 0) {
-          throw new ToolError("BUSY", "Session has pending inbox work", true);
-        }
-        const activeIds = await this.backend(operation, (deadlineAt) =>
-          this.client.getActiveSessionIds({ deadlineAt })
-        );
-        if (activeIds.includes(input.sessionId)) {
-          throw new ToolError("BUSY", "Session is currently running", true);
-        }
-        const permissionIds = await this.backend(operation, (deadlineAt) =>
-          this.client.listPermissionIds(input.sessionId, { deadlineAt })
-        );
-        if (permissionIds.length > 0) {
-          throw new ToolError("BUSY", "Session has pending permission requests", true);
-        }
-        const formIds = await this.backend(operation, (deadlineAt) =>
-          this.client.listFormIds(input.sessionId, { deadlineAt })
-        );
-        if (formIds.length > 0) {
-          throw new ToolError("BUSY", "Session has pending input forms", true);
-        }
-        if (await this.hasUncertainTurn(input.sessionId, operation)) {
-          throw new ToolError(
-            "BUSY",
-            "Session has an unfinished or uncertain turn",
-            true
-          );
-        }
+        await this.assertSessionIdle(input.sessionId, operation);
 
         let accepted;
         try {
@@ -996,9 +1124,12 @@ export class SessionAccessor {
         ...cursorContext,
         nativeLimit: backendLimit
       };
-      const nextCursor = page.cursor.next
-        ? this.messageCursors.issue(issueContext, page.cursor.next)
-        : null;
+      const maybeHasMore =
+        page.cursor.next !== null && page.messages.length >= backendLimit;
+      const nextCursor =
+        maybeHasMore && page.cursor.next
+          ? this.messageCursors.issue(issueContext, page.cursor.next)
+          : null;
       const previousCursor = page.cursor.previous
         ? this.messageCursors.issue(issueContext, page.cursor.previous)
         : null;
@@ -1043,6 +1174,241 @@ export class SessionAccessor {
     }
   }
 
+  async getCapabilities(input: CapabilitiesInput): Promise<GetCapabilitiesResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      const models = await this.backend(operation, (deadlineAt) =>
+        this.client.listModels(project.directory, { deadlineAt })
+      );
+      const agents = await this.backend(operation, (deadlineAt) =>
+        this.client.listAgents(project.directory, { deadlineAt })
+      );
+      return {
+        projectId: project.id,
+        models: models.map((model) => ({
+          id: this.safeDisplayText(model.id, 200),
+          providerID: this.safeDisplayText(model.providerID, 200),
+          label: this.safeDisplayText(model.name, 512),
+          variants: model.variants.map((variant) =>
+            this.safeDisplayText(variant.id, 128)
+          ),
+          available: isModelAvailable(model)
+        })),
+        agents: agents.map((agent) => this.toPublicAgent(agent)),
+        permissionPolicy: {
+          rules: effectivePermissionPolicy(project).map((rule) => ({ ...rule }))
+        }
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async setModel(input: SetModelInput): Promise<SetModelResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      this.validateSessionId(input.sessionId);
+      const model = this.validateModelRefInput(input.model);
+      const writeKey = `${project.id}\0${input.sessionId}`;
+      if (this.activeWrites.has(writeKey)) {
+        throw new ToolError(
+          "BUSY",
+          "Another write operation is already in progress for this session",
+          true
+        );
+      }
+      this.activeWrites.add(writeKey);
+      try {
+        const operation = this.startOperation();
+        await this.ensureCompatible(operation);
+        const before = await this.getRawGuardedSession(
+          project,
+          input.sessionId,
+          operation
+        );
+        this.assertControlledSession(project, before);
+        await this.resolveAvailableModel(project, model, operation);
+        await this.assertSessionIdle(input.sessionId, operation);
+
+        let writeFailure: ToolError | null = null;
+        try {
+          await this.backend(operation, (deadlineAt) =>
+            this.client.switchSessionModel(input.sessionId, model, { deadlineAt })
+          );
+        } catch (error) {
+          if (
+            error instanceof ToolError &&
+            (error.code === "TIMEOUT_OR_UNKNOWN" ||
+              error.code === "UPSTREAM_UNAVAILABLE")
+          ) {
+            writeFailure = error;
+          } else {
+            throw error;
+          }
+        }
+
+        let after: OpencodeSession;
+        try {
+          after = await this.getRawGuardedSession(project, input.sessionId, operation);
+        } catch (error) {
+          if (writeFailure) throw writeFailure;
+          throw error;
+        }
+        this.assertControlledSession(project, after);
+        if (!modelRefMatches(after.model, model)) {
+          if (writeFailure) throw writeFailure;
+          throw new ToolError(
+            "PROTOCOL",
+            "OpenCode backend did not apply the requested session model",
+            false
+          );
+        }
+        return {
+          projectId: project.id,
+          sessionId: input.sessionId,
+          model: {
+            providerID: model.providerID,
+            id: model.id,
+            variant: after.model?.variant ?? null
+          },
+          changed: !modelRefMatches(before.model, model),
+          verified: true,
+          reconciled: writeFailure !== null
+        };
+      } finally {
+        this.activeWrites.delete(writeKey);
+      }
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async setAgent(input: SetAgentInput): Promise<SetAgentResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      this.validateSessionId(input.sessionId);
+      const agentId = this.validateAgentId(input.agent);
+      const writeKey = `${project.id}\0${input.sessionId}`;
+      if (this.activeWrites.has(writeKey)) {
+        throw new ToolError(
+          "BUSY",
+          "Another write operation is already in progress for this session",
+          true
+        );
+      }
+      this.activeWrites.add(writeKey);
+      try {
+        const operation = this.startOperation();
+        await this.ensureCompatible(operation);
+        const before = await this.getRawGuardedSession(
+          project,
+          input.sessionId,
+          operation
+        );
+        this.assertControlledSession(project, before);
+        const resolved = await this.resolveAvailableAgent(project, agentId, operation);
+        await this.assertSessionIdle(input.sessionId, operation);
+
+        let writeFailure: ToolError | null = null;
+        try {
+          await this.backend(operation, (deadlineAt) =>
+            this.client.switchSessionAgent(input.sessionId, agentId, { deadlineAt })
+          );
+        } catch (error) {
+          if (
+            error instanceof ToolError &&
+            (error.code === "TIMEOUT_OR_UNKNOWN" ||
+              error.code === "UPSTREAM_UNAVAILABLE")
+          ) {
+            writeFailure = error;
+          } else {
+            throw error;
+          }
+        }
+
+        let after: OpencodeSession;
+        try {
+          after = await this.getRawGuardedSession(project, input.sessionId, operation);
+        } catch (error) {
+          if (writeFailure) throw writeFailure;
+          throw error;
+        }
+        this.assertControlledSession(project, after);
+        if (after.agent !== agentId) {
+          if (writeFailure) throw writeFailure;
+          throw new ToolError(
+            "PROTOCOL",
+            "OpenCode backend did not apply the requested session agent",
+            false
+          );
+        }
+        return {
+          projectId: project.id,
+          sessionId: input.sessionId,
+          agent: this.toPublicAgent(resolved),
+          changed: before.agent !== agentId,
+          verified: true,
+          reconciled: writeFailure !== null
+        };
+      } finally {
+        this.activeWrites.delete(writeKey);
+      }
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async listPermissions(input: ListPermissionsInput): Promise<ListPermissionsResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      this.validateSessionId(input.sessionId);
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      await this.getRawGuardedSession(project, input.sessionId, operation);
+      const items = await this.backend(operation, (deadlineAt) =>
+        this.client.listPermissions(input.sessionId, { deadlineAt })
+      );
+      const { permissions, truncated } = this.buildPermissionList(
+        input.sessionId,
+        items
+      );
+      return {
+        projectId: project.id,
+        sessionId: input.sessionId,
+        permissions,
+        returned: permissions.length,
+        truncated
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async listForms(input: ListFormsInput): Promise<ListFormsResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      this.validateSessionId(input.sessionId);
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      await this.getRawGuardedSession(project, input.sessionId, operation);
+      const items = await this.backend(operation, (deadlineAt) =>
+        this.client.listForms(input.sessionId, { deadlineAt })
+      );
+      const { forms, truncated } = this.buildFormList(input.sessionId, items);
+      return {
+        projectId: project.id,
+        sessionId: input.sessionId,
+        forms,
+        returned: forms.length,
+        truncated
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
   private startOperation(): OperationContext {
     return {
       deadlineAt: this.now() + this.operationDeadlineMs,
@@ -1078,37 +1444,35 @@ export class SessionAccessor {
 
   private async reconcileCreate(
     project: ProjectConfig,
-    nativeId: string,
-    title: string,
+    expected: ExpectedCreateSession,
     operation: OperationContext
   ): Promise<PublicSession | null> {
     let existing: OpencodeSession;
     try {
       existing = await this.backend(operation, (deadlineAt) =>
-        this.client.getSession(nativeId, { deadlineAt })
+        this.client.getSession(expected.nativeId, { deadlineAt })
       );
     } catch (error) {
       if (error instanceof ToolError && error.code === "NOT_FOUND") return null;
       return null;
     }
-    return await this.validateCreateResult(project, existing, nativeId, title, operation);
+    return await this.validateCreateResult(project, existing, expected, operation);
   }
 
   private async validateCreateResult(
     project: ProjectConfig,
     session: OpencodeSession,
-    nativeId: string,
-    title: string,
+    expected: ExpectedCreateSession,
     operation: OperationContext
   ): Promise<PublicSession> {
-    if (session.id !== nativeId) {
+    if (session.id !== expected.nativeId) {
       throw new ToolError(
         "PROTOCOL",
         "OpenCode backend returned a mismatched session ID",
         false
       );
     }
-    if (session.title !== title) {
+    if (session.title !== expected.title) {
       throw new ToolError(
         "VALIDATION",
         "requestId was already used with an incompatible payload",
@@ -1122,10 +1486,44 @@ export class SessionAccessor {
         false
       );
     }
-    if (!hasGatewayPermissionPolicy(session.permissions)) {
+    const storedFingerprint = gatewaySessionFingerprint(session.metadata);
+    if (storedFingerprint !== null && storedFingerprint !== expected.fingerprint) {
+      throw new ToolError(
+        "VALIDATION",
+        "requestId was already used with an incompatible payload",
+        false
+      );
+    }
+    if (storedFingerprint === null) {
+      if (
+        (expected.agent !== undefined && session.agent !== expected.agent) ||
+        (expected.model !== undefined && !modelRefMatches(session.model, expected.model))
+      ) {
+        throw new ToolError(
+          "VALIDATION",
+          "requestId was already used with an incompatible payload",
+          false
+        );
+      }
+    }
+    if (!permissionPoliciesEqual(session.permissions, expected.policy)) {
       throw new ToolError(
         "PROTOCOL",
         "OpenCode backend did not apply the required session permission policy",
+        false
+      );
+    }
+    if (expected.agent !== undefined && session.agent !== expected.agent) {
+      throw new ToolError(
+        "PROTOCOL",
+        "OpenCode backend did not apply the requested session agent",
+        false
+      );
+    }
+    if (expected.model !== undefined && !modelRefMatches(session.model, expected.model)) {
+      throw new ToolError(
+        "PROTOCOL",
+        "OpenCode backend did not apply the requested session model",
         false
       );
     }
@@ -1234,7 +1632,7 @@ export class SessionAccessor {
   }
 
   private assertControlledSession(project: ProjectConfig, session: OpencodeSession): void {
-    if (!hasGatewayPermissionPolicy(session.permissions)) {
+    if (!permissionPoliciesEqual(session.permissions, effectivePermissionPolicy(project))) {
       throw new ToolError(
         "SCOPE",
         "Session permission policy is not compatible with Gateway control operations",
@@ -1361,7 +1759,8 @@ export class SessionAccessor {
       }
       throw error;
     }
-    const partialHistory = page.cursor.next !== null;
+    const partialHistory =
+      page.cursor.next !== null && page.messages.length >= 20;
     const ordered = [...page.messages].reverse();
     let latestUserIndex = -1;
     for (let index = 0; index < ordered.length; index += 1) {
@@ -1386,12 +1785,16 @@ export class SessionAccessor {
     const inbox: OpencodeInboxItem[] = await this.backend(operation, (deadlineAt) =>
       this.client.listInbox(sessionId, { deadlineAt })
     );
-    const permissionIds = await this.backend(operation, (deadlineAt) =>
-      this.client.listPermissionIds(sessionId, { deadlineAt })
+    const permissionItems = await this.backend(operation, (deadlineAt) =>
+      this.client.listPermissions(sessionId, { deadlineAt })
     );
-    const formIds = await this.backend(operation, (deadlineAt) =>
-      this.client.listFormIds(sessionId, { deadlineAt })
+    const formItems = await this.backend(operation, (deadlineAt) =>
+      this.client.listForms(sessionId, { deadlineAt })
     );
+    const ownedPermissions = permissionItems.filter(
+      (item) => item.sessionID === sessionId
+    );
+    const ownedForms = formItems.filter((item) => item.sessionID === sessionId);
     const active = activeIds.includes(sessionId);
     const baseEvidence = {
       targetMessageId: targetMessageId ?? null,
@@ -1399,8 +1802,8 @@ export class SessionAccessor {
       idleMessageId: null as string | null,
       outcome: null as "succeeded" | "failed" | "interrupted" | null,
       inboxCount: inbox.length,
-      pendingPermissions: permissionIds.length,
-      pendingForms: formIds.length,
+      pendingPermissions: ownedPermissions.length,
+      pendingForms: ownedForms.length,
       activeInProcess: active
     };
     const snapshot = (
@@ -1433,7 +1836,8 @@ export class SessionAccessor {
       throw error;
     }
     const ordered = [...messagePage.messages].reverse();
-    const partialHistory = messagePage.cursor.next !== null;
+    const partialHistory =
+      messagePage.cursor.next !== null && messagePage.messages.length >= 50;
     const turnFor = (
       user: OpencodeMessage,
       userIndex: number
@@ -1488,8 +1892,8 @@ export class SessionAccessor {
       const terminal = terminalFromTurn(turn);
       if (terminal) return terminal;
       if (turn.hasNewerUser) return snapshot("unknown", "messages");
-      if (permissionIds.length > 0) return snapshot("waiting_permission", "permission");
-      if (formIds.length > 0) return snapshot("needs_input", "form");
+      if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
+      if (ownedForms.length > 0) return snapshot("needs_input", "form");
       if (active) return snapshot("running", "active");
       return snapshot("unknown", "messages");
     }
@@ -1500,14 +1904,14 @@ export class SessionAccessor {
     }
     if (latestUserIndex < 0) {
       if (partialHistory) return snapshot("unknown", "messages");
-      if (permissionIds.length > 0) return snapshot("waiting_permission", "permission");
-      if (formIds.length > 0) return snapshot("needs_input", "form");
+      if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
+      if (ownedForms.length > 0) return snapshot("needs_input", "form");
       if (active) return snapshot("running", "active");
       if (inbox.length > 0) return snapshot("queued", "inbox");
       return snapshot("idle", "session");
     }
-    if (permissionIds.length > 0) return snapshot("waiting_permission", "permission");
-    if (formIds.length > 0) return snapshot("needs_input", "form");
+    if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
+    if (ownedForms.length > 0) return snapshot("needs_input", "form");
     if (active) return snapshot("running", "active");
     if (inbox.length > 0) return snapshot("queued", "inbox");
     const latest = ordered[latestUserIndex]!;
@@ -1535,6 +1939,291 @@ export class SessionAccessor {
     } catch {
       throw new ToolError("SCOPE", "Unknown or disallowed projectId", false);
     }
+  }
+
+  private safeDisplayText(value: string, maxBytes: number): string {
+    return truncateUtf8(this.redactVisibleText(value), maxBytes).text;
+  }
+
+  private clipDisplayField(
+    value: string,
+    maxBytes: number
+  ): { text: string; clipped: boolean } {
+    const result = truncateUtf8(this.redactVisibleText(value), maxBytes);
+    return { text: result.text, clipped: result.truncated };
+  }
+
+  private toPublicAgent(agent: OpencodeAgentInfo): PublicAgent {
+    return {
+      id: this.safeDisplayText(agent.id, 128),
+      label: this.safeDisplayText(agent.name, 512),
+      description:
+        agent.description === undefined
+          ? null
+          : this.safeDisplayText(agent.description, 2048),
+      available: isAgentSelectable(agent)
+    };
+  }
+
+  private validateModelPart(
+    value: unknown,
+    field: "providerID" | "id" | "variant"
+  ): string {
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      value.length > 200 ||
+      value.trim() !== value ||
+      /[\s\u0000-\u001f\u007f]/.test(value)
+    ) {
+      throw new ToolError("VALIDATION", `Invalid model ${field}`, false);
+    }
+    return value;
+  }
+
+  private validateModelRefInput(input: unknown): {
+    providerID: string;
+    id: string;
+    variant?: string;
+  } {
+    if (input === null || typeof input !== "object" || Array.isArray(input)) {
+      throw new ToolError(
+        "VALIDATION",
+        "model must be an object with providerID and id",
+        false
+      );
+    }
+    const record = input as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (key !== "providerID" && key !== "id" && key !== "variant") {
+        throw new ToolError("VALIDATION", "model contains unsupported fields", false);
+      }
+    }
+    const providerID = this.validateModelPart(record.providerID, "providerID");
+    const id = this.validateModelPart(record.id, "id");
+    const variant =
+      record.variant === undefined
+        ? undefined
+        : this.validateModelPart(record.variant, "variant");
+    return {
+      providerID,
+      id,
+      ...(variant !== undefined ? { variant } : {})
+    };
+  }
+
+  private validateAgentId(agent: unknown): string {
+    if (typeof agent !== "string" || !AGENT_ID_PATTERN.test(agent)) {
+      throw new ToolError("VALIDATION", "Invalid agent ID", false);
+    }
+    return agent;
+  }
+
+  private async resolveAvailableModel(
+    project: ProjectConfig,
+    model: { providerID: string; id: string; variant?: string },
+    operation: OperationContext
+  ): Promise<OpencodeModelInfo> {
+    const models = await this.backend(operation, (deadlineAt) =>
+      this.client.listModels(project.directory, { deadlineAt })
+    );
+    const found = models.find(
+      (candidate) =>
+        candidate.providerID === model.providerID && candidate.id === model.id
+    );
+    if (!found) {
+      throw new ToolError(
+        "NOT_FOUND",
+        "Requested model was not found in the backend catalog",
+        false
+      );
+    }
+    if (!isModelAvailable(found)) {
+      throw new ToolError(
+        "VALIDATION",
+        "Requested model is disabled or deprecated",
+        false
+      );
+    }
+    if (
+      model.variant !== undefined &&
+      !found.variants.some((variant) => variant.id === model.variant)
+    ) {
+      throw new ToolError(
+        "VALIDATION",
+        "Requested model variant is not available",
+        false
+      );
+    }
+    return found;
+  }
+
+  private async resolveAvailableAgent(
+    project: ProjectConfig,
+    agentId: string,
+    operation: OperationContext
+  ): Promise<OpencodeAgentInfo> {
+    const agents = await this.backend(operation, (deadlineAt) =>
+      this.client.listAgents(project.directory, { deadlineAt })
+    );
+    const found = agents.find((candidate) => candidate.id === agentId);
+    if (!found) {
+      throw new ToolError(
+        "NOT_FOUND",
+        "Requested agent was not found in the backend catalog",
+        false
+      );
+    }
+    if (!isAgentSelectable(found)) {
+      throw new ToolError(
+        "VALIDATION",
+        "Requested agent is not selectable for sessions",
+        false
+      );
+    }
+    return found;
+  }
+
+  private async assertSessionIdle(
+    sessionId: string,
+    operation: OperationContext
+  ): Promise<void> {
+    const inbox = await this.backend(operation, (deadlineAt) =>
+      this.client.listInbox(sessionId, { deadlineAt })
+    );
+    if (inbox.length > 0) {
+      throw new ToolError("BUSY", "Session has pending inbox work", true);
+    }
+    const activeIds = await this.backend(operation, (deadlineAt) =>
+      this.client.getActiveSessionIds({ deadlineAt })
+    );
+    if (activeIds.includes(sessionId)) {
+      throw new ToolError("BUSY", "Session is currently running", true);
+    }
+    const permissions = await this.backend(operation, (deadlineAt) =>
+      this.client.listPermissions(sessionId, { deadlineAt })
+    );
+    if (permissions.some((item) => item.sessionID === sessionId)) {
+      throw new ToolError("BUSY", "Session has pending permission requests", true);
+    }
+    const forms = await this.backend(operation, (deadlineAt) =>
+      this.client.listForms(sessionId, { deadlineAt })
+    );
+    if (forms.some((item) => item.sessionID === sessionId)) {
+      throw new ToolError("BUSY", "Session has pending input forms", true);
+    }
+    if (await this.hasUncertainTurn(sessionId, operation)) {
+      throw new ToolError("BUSY", "Session has an unfinished or uncertain turn", true);
+    }
+  }
+
+  private buildPermissionList(
+    sessionId: string,
+    items: OpencodePermissionItem[]
+  ): { permissions: PublicPermission[]; truncated: boolean } {
+    const permissions: PublicPermission[] = [];
+    let truncated = false;
+    let usedBytes = 0;
+    for (const item of items) {
+      if (item.sessionID !== sessionId) {
+        truncated = true;
+        continue;
+      }
+      if (permissions.length >= MAX_OPERATOR_VISIBLE_ITEMS) {
+        truncated = true;
+        continue;
+      }
+      const requestId = this.clipDisplayField(item.id, 256);
+      const action = this.clipDisplayField(item.action, 256);
+      if (requestId.clipped || action.clipped) truncated = true;
+      const resources: string[] = [];
+      if (item.resources.length > MAX_PERMISSION_RESOURCES) truncated = true;
+      for (
+        let index = 0;
+        index < Math.min(item.resources.length, MAX_PERMISSION_RESOURCES);
+        index += 1
+      ) {
+        const resource = this.clipDisplayField(item.resources[index]!, 512);
+        if (resource.clipped) truncated = true;
+        resources.push(resource.text);
+      }
+      let message: string | null = null;
+      if (item.message !== null) {
+        const clipped = this.clipDisplayField(item.message, MAX_PERMISSION_MESSAGE_BYTES);
+        if (clipped.clipped) truncated = true;
+        message = clipped.text;
+      }
+      if (item.detailsOmitted) truncated = true;
+      const publicItem: PublicPermission = {
+        requestId: requestId.text,
+        action: action.text,
+        resources,
+        message
+      };
+      const bytes = Buffer.byteLength(JSON.stringify(publicItem), "utf8");
+      if (usedBytes + bytes + 1 > MAX_OPERATOR_VISIBLE_BYTES) {
+        truncated = true;
+        continue;
+      }
+      usedBytes += bytes + 1;
+      permissions.push(publicItem);
+    }
+    return { permissions, truncated };
+  }
+
+  private buildFormList(
+    sessionId: string,
+    items: OpencodeFormItem[]
+  ): { forms: PublicForm[]; truncated: boolean } {
+    const forms: PublicForm[] = [];
+    let truncated = false;
+    let usedBytes = 0;
+    for (const item of items) {
+      if (item.sessionID !== sessionId) {
+        truncated = true;
+        continue;
+      }
+      if (forms.length >= MAX_OPERATOR_VISIBLE_ITEMS) {
+        truncated = true;
+        continue;
+      }
+      const formId = this.clipDisplayField(item.id, 256);
+      const title = this.clipDisplayField(item.title, 512);
+      if (formId.clipped || title.clipped) truncated = true;
+      const fields: PublicFormField[] = [];
+      if (item.fields.length > MAX_FORM_FIELDS) truncated = true;
+      for (
+        let index = 0;
+        index < Math.min(item.fields.length, MAX_FORM_FIELDS);
+        index += 1
+      ) {
+        const field = item.fields[index]!;
+        const key = this.clipDisplayField(field.key, 128);
+        const label = this.clipDisplayField(field.label, 512);
+        const type = this.clipDisplayField(field.type, 64);
+        if (key.clipped || label.clipped || type.clipped) truncated = true;
+        fields.push({
+          key: key.text,
+          label: label.text,
+          type: type.text,
+          required: field.required
+        });
+      }
+      if (item.detailsOmitted) truncated = true;
+      const publicItem: PublicForm = {
+        formId: formId.text,
+        title: title.text,
+        fields
+      };
+      const bytes = Buffer.byteLength(JSON.stringify(publicItem), "utf8");
+      if (usedBytes + bytes + 1 > MAX_OPERATOR_VISIBLE_BYTES) {
+        truncated = true;
+        continue;
+      }
+      usedBytes += bytes + 1;
+      forms.push(publicItem);
+    }
+    return { forms, truncated };
   }
 
   private validateSessionId(sessionId: string): void {

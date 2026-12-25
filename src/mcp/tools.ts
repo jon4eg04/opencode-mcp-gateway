@@ -47,14 +47,25 @@ const VERIFIED_CAPABILITIES = [
   "session_send_message_async",
   "session_status",
   "session_messages",
-  "session_abort"
+  "session_abort",
+  "capabilities_model_agent_discovery",
+  "session_switch_model_agent",
+  "session_list_permissions_forms"
 ] as const;
 
+const modelRefInputSchema = z.object({
+  providerID: z.string().describe("OpenCode provider ID from opencode_capabilities"),
+  id: z.string().describe("OpenCode model ID from opencode_capabilities"),
+  variant: z.string().describe("Optional verified variant ID from opencode_capabilities").optional()
+});
+
 const LIMITATIONS = [
-  "Send and abort require a Gateway-managed session or explicit projects[].allowedSessionIds, plus an exact restrictive deny-all permission policy.",
+  "Send, abort, and model/agent switching require a Gateway-managed session or explicit projects[].allowedSessionIds, plus a session permission policy that exactly matches the project's configured rules (deny-all plus optional specific operator rules).",
+  "Session model/agent switching requires an idle controlled session, applies only to that session, shares the per-session write guard, and never changes global settings or Desktop sessions.",
   "Interrupt affects only execution owned by the configured OpenCode server process; Desktop or another process is not affected.",
-  "Permission and form approval tools are not exposed; approvals remain in the OpenCode UI.",
-  "Native model tool-call execution, denial and approval enforcement are not verified by live tests; do not treat model tool actions as sandboxed.",
+  "Pending permission/form listing is read-only, scoped and safe-field-only; approval/reply/always/remember tools are not exposed and approvals remain in the OpenCode UI.",
+  "Native model tool-call execution, denial and approval enforcement are not verified as a sandbox guarantee by live tests; do not treat model tool actions as isolated from the OS.",
+  "Project permissions policy controls OpenCode permission prompts; it is not an OS sandbox and does not restrict processes running as the same user.",
   "Live verification used an isolated OpenCode 2.6.7 process with DeepSeek; real GUI Desktop end-to-end remains unverified."
 ];
 
@@ -154,11 +165,13 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Create OpenCode session",
       description:
-        "Create an idempotent native OpenCode session in one explicitly configured project with metadata marker and restrictive deny-all native permission policy. requestId is mandatory and maps deterministically to the native session ID; retrying the same request with an identical payload returns the same session, while an incompatible payload is rejected. No parentID/fork/delete is exposed.",
+        "Create an idempotent native OpenCode session in one explicitly configured project with metadata marker and the project's configured native permission policy (deny-all by default; operator rules may add specific non-wildcard actions only). Optional model/agent must be currently available in the project catalog and are included in the idempotency fingerprint. requestId is mandatory and maps deterministically to the native session ID; retrying the same request with an identical payload returns the same session, while an incompatible payload is rejected. No parentID/fork/delete is exposed.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         title: z.string().describe("Session title (1-200 characters)"),
-        requestId: z.string().describe("Stable client request ID required for idempotency")
+        requestId: z.string().describe("Stable client request ID required for idempotency"),
+        model: modelRefInputSchema.optional().describe("Optional verified catalog model selection"),
+        agent: z.string().describe("Optional verified selectable agent ID").optional()
       },
       annotations: {
         readOnlyHint: false,
@@ -175,7 +188,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Send async OpenCode message",
       description:
-        "Accept a user message asynchronously in a scoped native OpenCode session. requestId is mandatory and maps deterministically to the native message ID; repeated compatible requests return the same acceptance, incompatible repeats are rejected. Sends explicit delivery=queue and resume=true, never steer; returns acceptance only, not the final answer. Allowed only for Gateway-managed sessions or explicit projects[].allowedSessionIds with exact deny-all policy. Rejects active, pending-inbox, pending permission/form or uncertain history sessions with BUSY and serializes writes per session; protection does not extend to another Desktop process.",
+        "Accept a user message asynchronously in a scoped native OpenCode session. requestId is mandatory and maps deterministically to the native message ID; repeated compatible requests return the same acceptance, incompatible repeats are rejected. Sends explicit delivery=queue and resume=true, never steer; returns acceptance only, not the final answer. Allowed only for Gateway-managed sessions or explicit projects[].allowedSessionIds with a session permission policy matching the project's configured rules (deny-all by default). Rejects active, pending-inbox, pending permission/form or uncertain history sessions with BUSY and serializes writes per session; protection does not extend to another Desktop process.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
@@ -235,7 +248,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Interrupt scoped OpenCode execution",
       description:
-        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false, using the same managed or explicit allowedSessionIds authorization and exact deny-all policy as writes. This control operation is not blocked by the per-session write lock/guard; work in another process, including Desktop, is explicitly not affected. Permission/form approvals are not exposed.",
+        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false, using the same managed or explicit allowedSessionIds authorization and configured session permission policy match as writes. This control operation is not blocked by the per-session write lock/guard; work in another process, including Desktop, is explicitly not affected. Permission/form approvals are not exposed.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)")
@@ -248,6 +261,92 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
       }
     },
     async (args) => safeTool(async () => await ctx.sessions.abortSession(args))
+  );
+
+  server.registerTool(
+    "opencode_capabilities",
+    {
+      title: "Discover OpenCode models, agents and effective policy",
+      description:
+        "Discover safe allowlisted model and agent availability for one configured project from the configured OpenCode backend, plus the project's effective operator permission policy. Returns only bounded id/providerID/label/variant/availability DTOs; raw provider settings, credentials, headers, agent instructions and raw permission metadata are never exposed. Requires a scoped projectId and never changes global settings.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID")
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.getCapabilities(args))
+  );
+
+  server.registerTool(
+    "opencode_set_model",
+    {
+      title: "Switch model for an idle OpenCode session",
+      description:
+        "Explicitly switch the model and optional verified variant of one controlled idle session. Accepts only currently available non-deprecated catalog models and verified variants. The session must be Gateway-managed or explicitly allowed and its permission policy must match the project's configured rules; tool arguments cannot widen permissions. Requires an idle session (no active, inbox, pending permission/form or uncertain turn), shares the per-session write guard with other writes, performs read-only post-mutation verification and never auto-retries or changes global/Desktop settings.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
+        model: modelRefInputSchema.describe("Verified catalog model reference")
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.setModel(args))
+  );
+
+  server.registerTool(
+    "opencode_set_agent",
+    {
+      title: "Switch agent for an idle OpenCode session",
+      description:
+        "Explicitly switch the agent of one controlled idle session to a currently available selectable non-hidden primary agent. The session must be Gateway-managed or explicitly allowed and its permission policy must match the project's configured rules; agent selection never bypasses or widens session permissions and no permissions argument is accepted. Requires an idle session, shares the per-session write guard with other writes, performs read-only post-mutation verification and never auto-retries or changes global/Desktop settings.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
+        agent: z.string().describe("Verified selectable agent ID from opencode_capabilities")
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.setAgent(args))
+  );
+
+  server.registerTool(
+    "opencode_list_permissions",
+    {
+      title: "List pending permissions safely",
+      description:
+        "List a bounded, redacted, read-only safe view of pending permission requests owned by one scoped native OpenCode session. Only requestId, action, bounded resources and redacted message are returned; raw metadata, source, save modes, payloads and items owned by another session are omitted. This tool never approves, rejects or replies; human approval remains in the OpenCode UI and no always/remember/bulk approval is supported.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)")
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.listPermissions(args))
+  );
+
+  server.registerTool(
+    "opencode_list_forms",
+    {
+      title: "List pending forms safely",
+      description:
+        "List a bounded, redacted, read-only safe view of pending input forms owned by one scoped native OpenCode session. Only formId, redacted title and allowlisted field key/label/type/required are returned; metadata, defaults, options, external URLs, descriptions, extra payloads and items owned by another session are omitted. This tool never submits or approves form values; responses remain in the OpenCode UI.",
+      inputSchema: {
+        projectId: z.string().describe("Configured Gateway project ID"),
+        sessionId: z.string().describe("Native OpenCode session ID (ses...)")
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async (args) => safeTool(async () => await ctx.sessions.listForms(args))
   );
 
   omitExperimentalToolExecution(server);

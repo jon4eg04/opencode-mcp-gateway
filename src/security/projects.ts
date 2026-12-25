@@ -1,12 +1,17 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { UserError } from "../errors.js";
+import {
+  validateConfiguredPermissionRules,
+  type PermissionRule
+} from "./permissions.js";
 
 export type ProjectInput = {
   id: string;
   name: string;
   directory: string;
   allowedSessionIds?: string[];
+  permissions?: PermissionRule[];
 };
 
 export type ProjectConfig = {
@@ -14,6 +19,7 @@ export type ProjectConfig = {
   name: string;
   directory: string;
   allowedSessionIds?: string[];
+  permissions?: PermissionRule[];
 };
 
 export type ProjectSummary = {
@@ -109,11 +115,13 @@ export function validateProjects(inputs: ProjectInput[]): ProjectConfig[] {
       }
       allowedSessionIds = [...new Set(input.allowedSessionIds)];
     }
+    const permissions = validateConfiguredPermissionRules(input.permissions);
     projects.push({
       id,
       name,
       directory: canonical,
-      ...(allowedSessionIds ? { allowedSessionIds } : {})
+      ...(allowedSessionIds ? { allowedSessionIds } : {}),
+      ...(permissions !== undefined ? { permissions } : {})
     });
   }
 

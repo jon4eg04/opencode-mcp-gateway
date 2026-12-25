@@ -28,6 +28,7 @@ export type FixtureProject = {
   name: string;
   directory: string;
   allowedSessionIds?: string[];
+  permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
 };
 
 export type JsonConfig = {
