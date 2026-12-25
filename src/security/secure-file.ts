@@ -39,11 +39,10 @@ export type ProtectedFileOptions = {
   aclOps?: WindowsAclOps;
 };
 
-function windowsPowerShellEnv(filePath: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ACL_PROBE_PATH: filePath };
-  // GitHub's pwsh shell exports a PSModulePath that makes Windows PowerShell
-  // 5.1 fail to load Microsoft.PowerShell.Security (Get-Acl). Let powershell.exe
-  // compute its own module path instead.
+function windowsPowerShellEnv(filePath: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, ACL_PROBE_PATH: filePath };
+  // GitHub's pwsh shell exports a PSModulePath that can make Windows PowerShell
+  // 5.1 fail to load its modules. Let powershell.exe use its own module path.
   delete env.PSModulePath;
   return env;
 }
@@ -61,15 +60,24 @@ function defaultWindowsAclOps(): WindowsAclOps {
       return match[0];
     },
     restrictToUser: async (filePath, sid) => {
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:ACL_TARGET_SID)",
+        "$acl = [System.Security.AccessControl.FileSecurity]::new()",
+        "$acl.SetAccessRuleProtection($true, $false)",
+        "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
+        "$acl.AddAccessRule($rule)",
+        "$acl.SetOwner($sid)",
+        "[System.IO.File]::SetAccessControl($env:ACL_PROBE_PATH, $acl)"
+      ].join("; ");
       await execFileAsync(
-        "icacls.exe",
-        [filePath, "/inheritance:r", "/grant:r", `*${sid}:F`],
-        { timeout: 10_000, windowsHide: true }
-      );
-      await execFileAsync(
-        "icacls.exe",
-        [filePath, "/setowner", `*${sid}`],
-        { timeout: 10_000, windowsHide: true }
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        {
+          env: windowsPowerShellEnv(filePath, { ACL_TARGET_SID: sid }),
+          timeout: 10_000,
+          windowsHide: true
+        }
       );
     },
     readEffectiveAcl: async (filePath) => {
