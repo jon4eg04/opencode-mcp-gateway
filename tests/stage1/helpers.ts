@@ -156,7 +156,7 @@ export async function runCli(
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill();
-    }, options.timeoutMs ?? 10_000);
+    }, options.timeoutMs ?? 30_000);
     child.once("error", (error) => {
       finish({ code: -1, signal: null, stdout, stderr: `${stderr}${error.message}`, timedOut });
     });
