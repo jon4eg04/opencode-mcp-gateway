@@ -6,6 +6,8 @@ import {
 } from "../server/fetch.js";
 
 export const SUPPORTED_OPENCODE_VERSION = "2.6.7";
+export const OPENCODE_RESPONSE_TOO_LARGE_MESSAGE =
+  "OpenCode backend response exceeded the size limit";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 128 * 1024;
@@ -664,7 +666,7 @@ export class OpencodeClient {
         });
       }
       if (error instanceof FetchSizeLimitError) {
-        throw clientError("PROTOCOL", "OpenCode backend response exceeded the size limit");
+        throw clientError("PROTOCOL", OPENCODE_RESPONSE_TOO_LARGE_MESSAGE);
       }
       throw clientError("UPSTREAM_UNAVAILABLE", "OpenCode backend is unavailable", {
         retryable: true

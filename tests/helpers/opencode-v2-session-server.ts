@@ -89,6 +89,13 @@ type Behavior = {
   failPromptStatus?: number;
   commitThenFailPromptStatus?: number;
   promptDelayMs?: number;
+  promptResponseSessionMismatch?: boolean;
+  promptResponseIdMismatch?: boolean;
+  onRequest?: (
+    method: string,
+    pathname: string,
+    query: Record<string, string>
+  ) => void;
   failInterruptStatus?: number;
 };
 
@@ -303,6 +310,7 @@ export async function startSessionBackend(
       }
     }
     requests.push({ method, pathname, query, authorization, body });
+    behavior.onRequest?.(method, pathname, query);
 
     if (authorization !== expectedAuth) {
       sendJson(res, 401, { error: "unauthorized" });
@@ -512,7 +520,17 @@ export async function startSessionBackend(
         sendJson(res, behavior.commitThenFailPromptStatus, { error: "prompt_uncertain" });
         return;
       }
-      sendJson(res, 200, { data: structuredClone(item) });
+      sendJson(res, 200, {
+        data: {
+          ...structuredClone(item),
+          ...(behavior.promptResponseIdMismatch
+            ? { id: "msg_mismatched_response_fixture" }
+            : {}),
+          ...(behavior.promptResponseSessionMismatch
+            ? { sessionID: "ses_mismatched_response_fixture" }
+            : {})
+        }
+      });
       return;
     }
 
@@ -605,11 +623,18 @@ export async function startSessionBackend(
           offset: 0
         };
       }
-      let rows = [...(historyMessages.get(sessionId) ?? [])];
-      if (state.type) rows = rows.filter((message) => message.type === state.type);
-      rows.sort((a, b) =>
-        state.order === "asc" ? a.time.created - b.time.created : b.time.created - a.time.created
-      );
+      const indexed = [...(historyMessages.get(sessionId) ?? [])]
+        .map((message, index) => ({ message, index }))
+        .filter((entry) => !state.type || entry.message.type === state.type);
+      indexed.sort((a, b) => {
+        const createdDiff =
+          state.order === "asc"
+            ? a.message.time.created - b.message.time.created
+            : b.message.time.created - a.message.time.created;
+        if (createdDiff !== 0) return createdDiff;
+        return state.order === "asc" ? a.index - b.index : b.index - a.index;
+      });
+      const rows = indexed.map((entry) => entry.message);
       const page = structuredClone(rows.slice(state.offset, state.offset + state.limit));
       const nextOffset = state.offset + state.limit;
       let next: string | null = null;

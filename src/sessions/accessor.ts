@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { ToolError } from "../mcp/results.js";
 import {
+  OPENCODE_RESPONSE_TOO_LARGE_MESSAGE,
   OpencodeClient,
   OpencodeClientError,
   type OpencodeInboxItem,
@@ -37,7 +38,7 @@ const DEFAULT_MAX_OPERATION_REQUESTS = 96;
 const MAX_STATUS_WAIT_MS = 5_000;
 const MAX_STATUS_POLLS = 8;
 const STATUS_POLL_MIN_SPACING_MS = 25;
-const MAX_TOTAL_VISIBLE_BYTES = 128 * 1024;
+const MAX_TOTAL_VISIBLE_BYTES = 32 * 1024;
 const MAX_SINGLE_MESSAGE_BYTES = 32 * 1024;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
@@ -217,6 +218,7 @@ export type SessionAccessorOptions = {
   operationDeadlineMs?: number;
   maxOperationRequests?: number;
   now?: () => number;
+  redactionSecrets?: string[];
 };
 
 type OperationContext = {
@@ -232,7 +234,7 @@ type NativeMessageLookup =
       found: true;
       kind: "user";
       text: string;
-      delivery: "queue" | "steer";
+      delivery: "queue" | "steer" | null;
       source: "history" | "inbox";
     }
   | { found: true; kind: "other"; source: "history" | "inbox" };
@@ -353,6 +355,7 @@ export class SessionAccessor {
   private readonly now: () => number;
   private readonly activeWrites = new Set<string>();
   private readonly messageCursors = new MessageCursorStore();
+  private readonly redactionSecrets: string[];
 
   constructor(
     private readonly client: OpencodeClient,
@@ -363,6 +366,13 @@ export class SessionAccessor {
     this.operationDeadlineMs = options.operationDeadlineMs ?? DEFAULT_OPERATION_DEADLINE_MS;
     this.maxOperationRequests = options.maxOperationRequests ?? DEFAULT_MAX_OPERATION_REQUESTS;
     this.now = options.now ?? (() => Date.now());
+    this.redactionSecrets = [
+      ...new Set(
+        (options.redactionSecrets ?? []).filter(
+          (secret): secret is string => typeof secret === "string" && secret.length >= 4
+        )
+      )
+    ].sort((left, right) => right.length - left.length);
   }
 
   async listSessions(input: ListSessionsInput): Promise<ListSessionsResult> {
@@ -564,7 +574,7 @@ export class SessionAccessor {
         const operation = this.startOperation();
         await this.ensureCompatible(operation);
         const session = await this.getRawGuardedSession(project, input.sessionId, operation);
-        this.assertWritableSession(project, session);
+        this.assertControlledSession(project, session);
         const nativeId = nativeMessageId(project.id, input.requestId);
 
         const existing = await this.lookupNativeMessage(
@@ -577,6 +587,13 @@ export class SessionAccessor {
             throw new ToolError(
               "VALIDATION",
               "requestId conflicts with an existing non-user item",
+              false
+            );
+          }
+          if (existing.delivery !== null && existing.delivery !== "queue") {
+            throw new ToolError(
+              "VALIDATION",
+              "requestId was already used with an incompatible delivery mode",
               false
             );
           }
@@ -610,6 +627,18 @@ export class SessionAccessor {
         );
         if (activeIds.includes(input.sessionId)) {
           throw new ToolError("BUSY", "Session is currently running", true);
+        }
+        const permissionIds = await this.backend(operation, (deadlineAt) =>
+          this.client.listPermissionIds(input.sessionId, { deadlineAt })
+        );
+        if (permissionIds.length > 0) {
+          throw new ToolError("BUSY", "Session has pending permission requests", true);
+        }
+        const formIds = await this.backend(operation, (deadlineAt) =>
+          this.client.listFormIds(input.sessionId, { deadlineAt })
+        );
+        if (formIds.length > 0) {
+          throw new ToolError("BUSY", "Session has pending input forms", true);
         }
         if (await this.hasUncertainTurn(input.sessionId, operation)) {
           throw new ToolError(
@@ -645,14 +674,30 @@ export class SessionAccessor {
             error instanceof ToolError &&
             (error.code === "TIMEOUT_OR_UNKNOWN" || error.code === "UPSTREAM_UNAVAILABLE")
           ) {
-            const reconciled = await this.reconcileMessage(
-              project.id,
-              input.requestId,
-              input.sessionId,
-              nativeId,
-              input.text,
-              operation
-            );
+            let reconciled;
+            try {
+              reconciled = await this.reconcileMessage(
+                project.id,
+                input.requestId,
+                input.sessionId,
+                nativeId,
+                input.text,
+                operation
+              );
+            } catch (reconciliationError) {
+              if (
+                reconciliationError instanceof ToolError &&
+                (reconciliationError.code === "TIMEOUT_OR_UNKNOWN" ||
+                  reconciliationError.code === "UPSTREAM_UNAVAILABLE")
+              ) {
+                throw new ToolError(
+                  "TIMEOUT_OR_UNKNOWN",
+                  "Message delivery is unknown; retry with the same requestId",
+                  true
+                );
+              }
+              throw reconciliationError;
+            }
             if (reconciled) return reconciled;
             throw new ToolError(
               "TIMEOUT_OR_UNKNOWN",
@@ -850,19 +895,43 @@ export class SessionAccessor {
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
       await this.getRawGuardedSession(project, input.sessionId, operation);
-      const page = await this.backend(operation, (deadlineAt) =>
-        this.client.listMessages(
-          input.sessionId,
-          {
-            limit,
-            ...(nativeCursor
-              ? { cursor: nativeCursor }
-              : { order: "desc" as const }),
-            ...(filter !== "all" ? { type: filter } : {})
-          },
-          { deadlineAt }
-        )
-      );
+      let backendLimit = limit;
+      let page;
+      for (;;) {
+        try {
+          page = await this.backend(operation, (deadlineAt) =>
+            this.client.listMessages(
+              input.sessionId,
+              {
+                limit: backendLimit,
+                ...(nativeCursor
+                  ? { cursor: nativeCursor }
+                  : { order: "desc" as const }),
+                ...(filter !== "all" ? { type: filter } : {})
+              },
+              { deadlineAt }
+            )
+          );
+          break;
+        } catch (error) {
+          if (
+            error instanceof ToolError &&
+            error.code === "PROTOCOL" &&
+            error.message === OPENCODE_RESPONSE_TOO_LARGE_MESSAGE
+          ) {
+            if (!nativeCursor && backendLimit > 1) {
+              backendLimit = Math.max(1, Math.floor(backendLimit / 2));
+              continue;
+            }
+            throw new ToolError(
+              "UNSUPPORTED",
+              "History message exceeds the safe response limit and cannot be returned",
+              false
+            );
+          }
+          throw error;
+        }
+      }
 
       const perMessageMaxBytes = Math.max(
         1,
@@ -875,7 +944,8 @@ export class SessionAccessor {
       for (const message of page.messages) {
         if (message.type === "user") {
           if (filter === "assistant") continue;
-          const clipped = truncateUtf8(message.text, perMessageMaxBytes);
+          const visible = this.redactVisibleText(message.text);
+          const clipped = truncateUtf8(visible, perMessageMaxBytes);
           messages.push({
             messageId: message.id,
             role: "user",
@@ -893,7 +963,8 @@ export class SessionAccessor {
             .map((part) => (part.type === "text" ? part.text : ""))
             .join("\n");
           if (text.length === 0) continue;
-          const clipped = truncateUtf8(text, perMessageMaxBytes);
+          const visible = this.redactVisibleText(text);
+          const clipped = truncateUtf8(visible, perMessageMaxBytes);
           messages.push({
             messageId: message.id,
             role: "assistant",
@@ -944,7 +1015,8 @@ export class SessionAccessor {
       this.validateSessionId(input.sessionId);
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
-      await this.getRawGuardedSession(project, input.sessionId, operation);
+      const rawSession = await this.getRawGuardedSession(project, input.sessionId, operation);
+      this.assertControlledSession(project, rawSession);
       const interrupted = await this.backend(operation, (deadlineAt) =>
         this.client.interruptSession(input.sessionId, { resume: false }, { deadlineAt })
       );
@@ -1150,11 +1222,11 @@ export class SessionAccessor {
     throw new ToolError("SCOPE", "Session history provenance cannot be verified", false);
   }
 
-  private assertWritableSession(project: ProjectConfig, session: OpencodeSession): void {
+  private assertControlledSession(project: ProjectConfig, session: OpencodeSession): void {
     if (!hasGatewayPermissionPolicy(session.permissions)) {
       throw new ToolError(
         "SCOPE",
-        "Session permission policy is not compatible with Gateway writes",
+        "Session permission policy is not compatible with Gateway control operations",
         false
       );
     }
@@ -1163,7 +1235,7 @@ export class SessionAccessor {
     if (!managed && !allowedByOwner) {
       throw new ToolError(
         "SCOPE",
-        "Session was not created by Gateway and is not explicitly allowed for writes",
+        "Session was not created by Gateway and is not explicitly allowed for control operations",
         false
       );
     }
@@ -1178,12 +1250,19 @@ export class SessionAccessor {
       const message = await this.backend(operation, (deadlineAt) =>
         this.client.getMessage(sessionId, nativeId, { deadlineAt })
       );
+      if (message.id !== nativeId) {
+        throw new ToolError(
+          "PROTOCOL",
+          "OpenCode backend returned a mismatched message ID",
+          false
+        );
+      }
       if (message.type === "user") {
         return {
           found: true,
           kind: "user",
           text: message.text,
-          delivery: "queue",
+          delivery: null,
           source: "history"
         };
       }
@@ -1196,6 +1275,13 @@ export class SessionAccessor {
     );
     const item = inbox.find((candidate) => candidate.id === nativeId);
     if (!item) return { found: false };
+    if (item.sessionID !== sessionId) {
+      throw new ToolError(
+        "PROTOCOL",
+        "OpenCode backend returned a mismatched message session ID",
+        false
+      );
+    }
     if (item.type === "user") {
       return {
         found: true,
@@ -1218,7 +1304,11 @@ export class SessionAccessor {
   ): Promise<SendMessageResult | null> {
     const lookup = await this.lookupNativeMessage(sessionId, nativeId, operation);
     if (!lookup.found) return null;
-    if (lookup.kind !== "user" || lookup.text !== text) {
+    if (
+      lookup.kind !== "user" ||
+      lookup.text !== text ||
+      (lookup.delivery !== null && lookup.delivery !== "queue")
+    ) {
       throw new ToolError(
         "VALIDATION",
         "requestId was already used with an incompatible payload",
@@ -1244,14 +1334,16 @@ export class SessionAccessor {
     const page = await this.backend(operation, (deadlineAt) =>
       this.client.listMessages(sessionId, { limit: 20, order: "desc" }, { deadlineAt })
     );
-    const ascending = [...page.messages].sort((a, b) => a.time.created - b.time.created);
-    const users = ascending.filter((message) => message.type === "user");
-    const latest = users[users.length - 1];
-    if (!latest) return false;
-    return !ascending.some(
-      (message) =>
-        message.time.created > latest.time.created && readIdleOutcome(message) !== null
-    );
+    const partialHistory = page.cursor.next !== null;
+    const ordered = [...page.messages].reverse();
+    let latestUserIndex = -1;
+    for (let index = 0; index < ordered.length; index += 1) {
+      if (ordered[index]?.type === "user") latestUserIndex = index;
+    }
+    if (latestUserIndex < 0) return partialHistory;
+    return !ordered
+      .slice(latestUserIndex + 1)
+      .some((message) => readIdleOutcome(message) !== null);
   }
 
   private async readStatusSnapshot(
@@ -1277,7 +1369,8 @@ export class SessionAccessor {
       this.client.listMessages(sessionId, { limit: 50, order: "desc" }, { deadlineAt })
     );
     const active = activeIds.includes(sessionId);
-    const messages = [...messagePage.messages].sort((a, b) => a.time.created - b.time.created);
+    const ordered = [...messagePage.messages].reverse();
+    const partialHistory = messagePage.cursor.next !== null;
     const baseEvidence = {
       targetMessageId: targetMessageId ?? null,
       assistantMessageId: null as string | null,
@@ -1300,26 +1393,31 @@ export class SessionAccessor {
       source,
       evidence: { ...baseEvidence, ...evidence }
     });
-    const turnFor = (user: OpencodeMessage): {
+    const turnFor = (
+      user: OpencodeMessage,
+      userIndex: number
+    ): {
       idle?: OpencodeMessage;
       assistant?: OpencodeMessage;
+      hasNewerUser: boolean;
     } => {
-      const index = messages.findIndex((message) => message.id === user.id);
-      if (index < 0) return {};
       let assistant: OpencodeMessage | undefined;
-      for (let cursor = index + 1; cursor < messages.length; cursor += 1) {
-        const message = messages[cursor]!;
-        if (message.type === "user") break;
+      for (let cursor = userIndex + 1; cursor < ordered.length; cursor += 1) {
+        const message = ordered[cursor]!;
+        if (message.type === "user") {
+          return { assistant, hasNewerUser: true };
+        }
         if (message.type === "assistant" && !assistant) assistant = message;
         if (readIdleOutcome(message) !== null) {
-          return { idle: message, assistant };
+          return { idle: message, assistant, hasNewerUser: false };
         }
       }
-      return { assistant };
+      return { assistant, hasNewerUser: false };
     };
-    const terminalFromTurn = (
-      turn: { idle?: OpencodeMessage; assistant?: OpencodeMessage }
-    ): StatusSnapshot | null => {
+    const terminalFromTurn = (turn: {
+      idle?: OpencodeMessage;
+      assistant?: OpencodeMessage;
+    }): StatusSnapshot | null => {
       const outcome = readIdleOutcome(turn.idle);
       if (!outcome || !turn.idle) return null;
       return snapshot(outcome, "idle_marker", {
@@ -1333,29 +1431,58 @@ export class SessionAccessor {
       if (inbox.some((item) => item.id === targetMessageId)) {
         return snapshot("queued", "inbox");
       }
-      const target = messages.find(
-        (message) => message.id === targetMessageId && message.type === "user"
-      );
-      if (!target) return snapshot("unknown", "unknown");
-      const turn = turnFor(target);
+      let targetIndex = -1;
+      for (let index = 0; index < ordered.length; index += 1) {
+        const message = ordered[index]!;
+        if (message.id === targetMessageId && message.type === "user") {
+          targetIndex = index;
+          break;
+        }
+      }
+      if (targetIndex < 0) {
+        return snapshot("unknown", partialHistory ? "messages" : "unknown");
+      }
+      const target = ordered[targetIndex]!;
+      const turn = turnFor(target, targetIndex);
       const terminal = terminalFromTurn(turn);
       if (terminal) return terminal;
+      if (turn.hasNewerUser) return snapshot("unknown", "messages");
       if (permissionIds.length > 0) return snapshot("waiting_permission", "permission");
       if (formIds.length > 0) return snapshot("needs_input", "form");
       if (active) return snapshot("running", "active");
       return snapshot("unknown", "messages");
     }
 
+    let latestUserIndex = -1;
+    for (let index = 0; index < ordered.length; index += 1) {
+      if (ordered[index]?.type === "user") latestUserIndex = index;
+    }
+    if (latestUserIndex < 0) {
+      if (partialHistory) return snapshot("unknown", "messages");
+      if (permissionIds.length > 0) return snapshot("waiting_permission", "permission");
+      if (formIds.length > 0) return snapshot("needs_input", "form");
+      if (active) return snapshot("running", "active");
+      if (inbox.length > 0) return snapshot("queued", "inbox");
+      return snapshot("idle", "session");
+    }
     if (permissionIds.length > 0) return snapshot("waiting_permission", "permission");
     if (formIds.length > 0) return snapshot("needs_input", "form");
     if (active) return snapshot("running", "active");
     if (inbox.length > 0) return snapshot("queued", "inbox");
-    const users = messages.filter((message) => message.type === "user");
-    const latest = users[users.length - 1];
-    if (!latest) return snapshot("idle", "session");
-    const terminal = terminalFromTurn(turnFor(latest));
+    const latest = ordered[latestUserIndex]!;
+    const terminal = terminalFromTurn(turnFor(latest, latestUserIndex));
     if (terminal) return terminal;
     return snapshot("unknown", "messages");
+  }
+
+  private redactVisibleText(text: string): string {
+    let output = text;
+    for (const secret of this.redactionSecrets) {
+      if (output.includes(secret)) {
+        output = output.split(secret).join("[REDACTED]");
+      }
+    }
+    return output;
   }
 
   private verifiedProject(projectId: string): ProjectConfig {

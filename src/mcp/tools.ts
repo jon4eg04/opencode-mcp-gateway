@@ -40,6 +40,23 @@ async function probeBackendHealth(config: GatewayConfig): Promise<BackendHealth>
   }
 }
 
+const VERIFIED_CAPABILITIES = [
+  "project_registry",
+  "opencode_v2_info",
+  "session_list_get_create",
+  "session_send_message_async",
+  "session_status",
+  "session_messages",
+  "session_abort"
+] as const;
+
+const LIMITATIONS = [
+  "Send and abort require a Gateway-managed session or explicit projects[].allowedSessionIds, plus an exact restrictive deny-all permission policy.",
+  "Interrupt affects only execution owned by the configured OpenCode server process; Desktop or another process is not affected.",
+  "Permission and form approval tools are not exposed; approvals remain in the OpenCode UI.",
+  "Live verification used an isolated OpenCode 2.6.7 process with DeepSeek; real GUI Desktop end-to-end remains unverified."
+];
+
 export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
   const server = new McpServer(
     { name: "opencode-chatgpt-bridge", version: "0.1.0" },
@@ -51,22 +68,28 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Bridge health",
       description:
-        "Report safe local Gateway readiness, OpenCode v2 compatibility and available capabilities.",
+        "Report safe local Gateway readiness, OpenCode v2 compatibility, live-verified capability metadata and explicit operational limitations without secrets or internal paths.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
     async () =>
       safeTool(async () => {
         const backend = await probeBackendHealth(ctx.config);
+        const backendDependent = backend.compatible;
         return {
           ok: true,
           gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
           authMode: ctx.config.auth?.mode ?? "bearer",
           backend,
-          capabilities: [
-            "project_registry",
-            ...(backend.compatible ? ["opencode_v2_info"] : [])
-          ],
+          capabilities: VERIFIED_CAPABILITIES.map((id) => ({
+            id,
+            available:
+              id === "project_registry"
+                ? true
+                : backendDependent,
+            verification: "live"
+          })),
+          limitations: LIMITATIONS,
           projectCount: ctx.registry.list().length
         };
       })
@@ -124,7 +147,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Create OpenCode session",
       description:
-        "Create an idempotent native OpenCode session in one explicitly configured project. requestId is mandatory and maps deterministically to the native session ID; retrying the same request with an identical payload returns the same session, while an incompatible payload is rejected. No parentID/fork/delete is exposed.",
+        "Create an idempotent native OpenCode session in one explicitly configured project with metadata marker and restrictive deny-all native permission policy. requestId is mandatory and maps deterministically to the native session ID; retrying the same request with an identical payload returns the same session, while an incompatible payload is rejected. No parentID/fork/delete is exposed.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         title: z.string().describe("Session title (1-200 characters)"),
@@ -145,7 +168,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Send async OpenCode message",
       description:
-        "Accept a user message asynchronously in a scoped native OpenCode session. requestId is mandatory and maps deterministically to the native message ID; repeated compatible requests return the same acceptance, incompatible repeats are rejected. Sends explicit delivery=queue and resume=true, never steer; returns acceptance only, not the final answer. Rejects active, pending-inbox or uncertain sessions with BUSY and serializes writes per session.",
+        "Accept a user message asynchronously in a scoped native OpenCode session. requestId is mandatory and maps deterministically to the native message ID; repeated compatible requests return the same acceptance, incompatible repeats are rejected. Sends explicit delivery=queue and resume=true, never steer; returns acceptance only, not the final answer. Allowed only for Gateway-managed sessions or explicit projects[].allowedSessionIds with exact deny-all policy. Rejects active, pending-inbox, pending permission/form or uncertain history sessions with BUSY and serializes writes per session; protection does not extend to another Desktop process.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
@@ -167,7 +190,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Get OpenCode session task status",
       description:
-        "Report a scoped session/task state with evidence: queued, running, waiting_permission, needs_input, succeeded, failed, interrupted, idle or unknown. Success/failure is correlated to the supplied native messageId via the following idle marker, never a stale session outcome. Optional waitMs performs bounded polling within limits; it never waits for the whole task runtime.",
+        "Report a scoped session/task state with evidence: queued, running, waiting_permission, needs_input, succeeded, failed, interrupted, idle or unknown. Success/failure is correlated to the supplied native messageId via the following idle marker in native order, never a stale session outcome; session-wide state is not attributed to an older turn, and partial/unprovable history returns unknown. Optional waitMs performs bounded polling within limits; it never waits for the whole task runtime.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
@@ -184,7 +207,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Get bounded OpenCode session history",
       description:
-        "Return bounded, paginated visible user/assistant messages for a scoped native OpenCode session. Reasoning, tool payloads, metadata and raw upstream fields are never returned. Continuations are opaque handles bound to project, session, limit and filter; truncation and continuation are reported explicitly.",
+        "Return bounded, paginated visible user/assistant messages for a scoped native OpenCode session. Backend pages are fetched adaptively within strict response limits; if one message exceeds the safe limit, an explicit limitation is returned. Reasoning, tool payloads, metadata and raw upstream fields are never returned; known Gateway/backend secrets are redacted in visible text and UTF-8 truncation is explicit. Continuations are opaque handles bound to project, session, limit and filter.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)"),
@@ -205,7 +228,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Interrupt scoped OpenCode execution",
       description:
-        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false. It is a separate control operation and is not blocked by the write guard; work in another process, including Desktop, is explicitly not affected.",
+        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false, using the same managed or explicit allowedSessionIds authorization and exact deny-all policy as writes. This control operation is not blocked by the per-session write lock/guard; work in another process, including Desktop, is explicitly not affected. Permission/form approvals are not exposed.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)")

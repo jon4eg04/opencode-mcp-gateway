@@ -138,8 +138,15 @@ export async function startHttpServer(runtime: BridgeRuntime): Promise<Server> {
     username: config.opencode.username,
     password: config.opencode.password
   });
+  const redactionSecrets = [
+    config.opencode.password,
+    ...(config.auth.mode !== "oauth2" && typeof config.auth.token === "string"
+      ? [config.auth.token]
+      : [])
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
   const sessions =
-    runtime.sessionAccessor ?? new SessionAccessor(client, registry);
+    runtime.sessionAccessor ??
+    new SessionAccessor(client, registry, undefined, { redactionSecrets });
   const context = { config, registry, sessions };
 
   const app = express();
