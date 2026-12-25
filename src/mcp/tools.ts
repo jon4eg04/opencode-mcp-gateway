@@ -54,6 +54,7 @@ const LIMITATIONS = [
   "Send and abort require a Gateway-managed session or explicit projects[].allowedSessionIds, plus an exact restrictive deny-all permission policy.",
   "Interrupt affects only execution owned by the configured OpenCode server process; Desktop or another process is not affected.",
   "Permission and form approval tools are not exposed; approvals remain in the OpenCode UI.",
+  "Native model tool-call execution, denial and approval enforcement are not verified by live tests; do not treat model tool actions as sandboxed.",
   "Live verification used an isolated OpenCode 2.6.7 process with DeepSeek; real GUI Desktop end-to-end remains unverified."
 ];
 
@@ -81,14 +82,20 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
           gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
           authMode: ctx.config.auth?.mode ?? "bearer",
           backend,
-          capabilities: VERIFIED_CAPABILITIES.map((id) => ({
-            id,
-            available:
-              id === "project_registry"
-                ? true
-                : backendDependent,
-            verification: "live"
-          })),
+          capabilities: [
+            ...VERIFIED_CAPABILITIES.map((id) => ({
+              id,
+              available: id === "project_registry" ? true : backendDependent,
+              verification: "live",
+              scope: "mcp_tool_semantics"
+            })),
+            {
+              id: "model_tool_action_enforcement",
+              available: false,
+              verification: "unverified",
+              scope: "model_tool_runtime_safety"
+            }
+          ],
           limitations: LIMITATIONS,
           projectCount: ctx.registry.list().length
         };

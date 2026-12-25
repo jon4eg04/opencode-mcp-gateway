@@ -567,6 +567,7 @@ describe("stage 4 review fixes", () => {
       id?: string;
       available?: boolean;
       verification?: string;
+      scope?: string;
     }>;
     expect(capabilities.every((entry) => typeof entry === "object" && entry !== null)).toBe(true);
     expect(capabilities.map((entry) => entry.id)).toEqual(
@@ -577,15 +578,24 @@ describe("stage 4 review fixes", () => {
         "session_send_message_async",
         "session_status",
         "session_messages",
-        "session_abort"
+        "session_abort",
+        "model_tool_action_enforcement"
       ])
     );
     for (const capability of capabilities) {
-      expect(capability.verification, capability.id).toBe("live");
       expect(typeof capability.available, capability.id).toBe("boolean");
+      if (capability.id === "model_tool_action_enforcement") {
+        expect(capability.verification).toBe("unverified");
+        expect(capability.available).toBe(false);
+        expect(capability.scope).toMatch(/model|runtime|safety/i);
+      } else {
+        expect(capability.verification, capability.id).toBe("live");
+        expect(capability.scope).toMatch(/mcp/i);
+      }
     }
     expect(JSON.stringify(health.limitations)).toMatch(/allowedSessionIds|deny-all/i);
     expect(JSON.stringify(health.limitations)).toMatch(/Desktop|another process|process/i);
+    expect(JSON.stringify(health.limitations)).toMatch(/tool-call|tool action|unverified/i);
     expect(JSON.stringify(health)).not.toContain(VALID_TOKEN);
     expect(JSON.stringify(health)).not.toContain(BACKEND_PASSWORD);
 

@@ -119,6 +119,7 @@ export type SessionStatusSource =
   | "idle_marker"
   | "messages"
   | "session"
+  | "limited"
   | "unknown";
 
 export type GetSessionStatusInput = {
@@ -134,6 +135,7 @@ export type GetSessionStatusResult = {
   targetMessageId: string | null;
   state: SessionTaskState;
   source: SessionStatusSource;
+  limitation: string | null;
   evidence: {
     targetMessageId: string | null;
     assistantMessageId: string | null;
@@ -181,6 +183,7 @@ export type GetMessagesResult = {
   nextCursor: string | null;
   previousCursor: string | null;
   truncated: boolean;
+  limitation: string | null;
 };
 
 export type AbortSessionInput = {
@@ -859,6 +862,7 @@ export class SessionAccessor {
         filter
       };
       let nativeCursor: string | undefined;
+      let backendLimit = limit;
       if (input.cursor !== undefined) {
         if (
           typeof input.cursor !== "string" ||
@@ -890,12 +894,12 @@ export class SessionAccessor {
           );
         }
         nativeCursor = stored.nativeCursor;
+        backendLimit = stored.context.nativeLimit ?? limit;
       }
 
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
       await this.getRawGuardedSession(project, input.sessionId, operation);
-      let backendLimit = limit;
       let page;
       for (;;) {
         try {
@@ -925,7 +929,9 @@ export class SessionAccessor {
             }
             throw new ToolError(
               "UNSUPPORTED",
-              "History message exceeds the safe response limit and cannot be returned",
+              nativeCursor
+                ? "History page exceeds the safe response limit; cannot safely fetch continuation"
+                : "History page exceeds the safe response limit and cannot be returned",
               false
             );
           }
@@ -986,11 +992,15 @@ export class SessionAccessor {
           });
         }
       }
+      const issueContext: MessageCursorContext = {
+        ...cursorContext,
+        nativeLimit: backendLimit
+      };
       const nextCursor = page.cursor.next
-        ? this.messageCursors.issue(cursorContext, page.cursor.next)
+        ? this.messageCursors.issue(issueContext, page.cursor.next)
         : null;
       const previousCursor = page.cursor.previous
-        ? this.messageCursors.issue(cursorContext, page.cursor.previous)
+        ? this.messageCursors.issue(issueContext, page.cursor.previous)
         : null;
       return {
         projectId: project.id,
@@ -1002,7 +1012,8 @@ export class SessionAccessor {
         hasMore: nextCursor !== null,
         nextCursor,
         previousCursor,
-        truncated: messages.some((message) => message.truncated)
+        truncated: messages.some((message) => message.truncated),
+        limitation: null
       };
     } catch (error) {
       throw mapClientError(error);
@@ -1331,9 +1342,25 @@ export class SessionAccessor {
     sessionId: string,
     operation: OperationContext
   ): Promise<boolean> {
-    const page = await this.backend(operation, (deadlineAt) =>
-      this.client.listMessages(sessionId, { limit: 20, order: "desc" }, { deadlineAt })
-    );
+    let page;
+    try {
+      page = await this.backend(operation, (deadlineAt) =>
+        this.client.listMessages(sessionId, { limit: 20, order: "desc" }, { deadlineAt })
+      );
+    } catch (error) {
+      if (
+        error instanceof ToolError &&
+        error.code === "PROTOCOL" &&
+        error.message === OPENCODE_RESPONSE_TOO_LARGE_MESSAGE
+      ) {
+        throw new ToolError(
+          "BUSY",
+          "Session history exceeds the safe response limit; cannot verify idle state",
+          false
+        );
+      }
+      throw error;
+    }
     const partialHistory = page.cursor.next !== null;
     const ordered = [...page.messages].reverse();
     let latestUserIndex = -1;
@@ -1365,12 +1392,7 @@ export class SessionAccessor {
     const formIds = await this.backend(operation, (deadlineAt) =>
       this.client.listFormIds(sessionId, { deadlineAt })
     );
-    const messagePage = await this.backend(operation, (deadlineAt) =>
-      this.client.listMessages(sessionId, { limit: 50, order: "desc" }, { deadlineAt })
-    );
     const active = activeIds.includes(sessionId);
-    const ordered = [...messagePage.messages].reverse();
-    const partialHistory = messagePage.cursor.next !== null;
     const baseEvidence = {
       targetMessageId: targetMessageId ?? null,
       assistantMessageId: null as string | null,
@@ -1384,15 +1406,34 @@ export class SessionAccessor {
     const snapshot = (
       state: SessionTaskState,
       source: SessionStatusSource,
-      evidence: Partial<GetSessionStatusResult["evidence"]> = {}
+      evidence: Partial<GetSessionStatusResult["evidence"]> = {},
+      limitation: string | null = null
     ): StatusSnapshot => ({
       projectId: project.id,
       sessionId,
       targetMessageId: targetMessageId ?? null,
       state,
       source,
+      limitation,
       evidence: { ...baseEvidence, ...evidence }
     });
+    let messagePage;
+    try {
+      messagePage = await this.backend(operation, (deadlineAt) =>
+        this.client.listMessages(sessionId, { limit: 50, order: "desc" }, { deadlineAt })
+      );
+    } catch (error) {
+      if (
+        error instanceof ToolError &&
+        error.code === "PROTOCOL" &&
+        error.message === OPENCODE_RESPONSE_TOO_LARGE_MESSAGE
+      ) {
+        return snapshot("unknown", "limited", {}, "history_response_too_large");
+      }
+      throw error;
+    }
+    const ordered = [...messagePage.messages].reverse();
+    const partialHistory = messagePage.cursor.next !== null;
     const turnFor = (
       user: OpencodeMessage,
       userIndex: number

@@ -11,6 +11,7 @@ export type MessageCursorContext = {
   sessionId: string;
   limit: number;
   filter: MessageFilter;
+  nativeLimit?: number;
 };
 
 export type MessageFilter = "all" | "user" | "assistant";
