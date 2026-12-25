@@ -1,0 +1,323 @@
+import { createServer } from "node:net";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import {
+  BACKEND_PASSWORD,
+  PROJECT_ID,
+  PROJECT_NAME,
+  VALID_TOKEN,
+  connectMcp,
+  freePort,
+  initializeBody,
+  makeProjectDir,
+  makeTempDir,
+  makeTestGatewayConfig,
+  rawHttpRequest,
+  startMockOpencode,
+  startTestServer,
+  type MockOpencode,
+  type TestServer
+} from "./helpers.js";
+
+const tempDirs: string[] = [];
+
+async function makeBase(): Promise<{
+  root: string;
+  projectDir: string;
+  stateDir: string;
+  port: number;
+  mock: MockOpencode;
+}> {
+  const root = await makeTempDir("stage1-transport-");
+  tempDirs.push(root);
+  const projectDir = await makeProjectDir(root);
+  const stateDir = join(root, "state");
+  const port = await freePort();
+  const mock = await startMockOpencode();
+  return { root, projectDir, stateDir, port, mock };
+}
+
+async function startWith(
+  base: Awaited<ReturnType<typeof makeBase>>,
+  overrides: Partial<Parameters<typeof makeTestGatewayConfig>[0]> = {}
+): Promise<TestServer> {
+  const config = await makeTestGatewayConfig({
+    port: base.port,
+    projectDir: base.projectDir,
+    stateDir: base.stateDir,
+    backendUrl: base.mock.url,
+    ...overrides
+  });
+  return await startTestServer(config);
+}
+
+afterAll(async () => {
+  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe("stage 1 MCP transport and auth", () => {
+  it("refuses to start when no MCP auth token is configured", async () => {
+    const base = await makeBase();
+    try {
+      let started: TestServer | undefined;
+      let failure: unknown;
+      try {
+        started = await startWith(base, { token: null });
+      } catch (error) {
+        failure = error;
+      }
+      if (started) await started.close();
+      expect(started).toBeUndefined();
+      expect(String(failure)).toMatch(/token|auth/i);
+    } finally {
+      await base.mock.close();
+    }
+  });
+
+  it("rejects query and path tokens in normal Bearer mode", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const queryResponse = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: `/mcp?token=${VALID_TOKEN}`,
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: initializeBody()
+      });
+      expect(queryResponse.status).toBe(401);
+
+      const pathGet = await rawHttpRequest(server.port, {
+        method: "GET",
+        path: `/mcp/${VALID_TOKEN}`,
+        headers: { accept: "application/json, text/event-stream" }
+      });
+      expect(pathGet.status).toBe(404);
+
+      const pathPost = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: `/mcp/${VALID_TOKEN}`,
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: initializeBody()
+      });
+      expect(pathPost.status).toBe(404);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("protects every MCP HTTP method with Bearer authentication", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      for (const method of ["POST", "GET", "DELETE"] as const) {
+        const missing = await rawHttpRequest(server.port, {
+          method,
+          path: "/mcp",
+          headers: method === "POST" ? { "content-type": "application/json" } : {},
+          body: method === "POST" ? initializeBody() : undefined
+        });
+        expect(missing.status, `${method} without auth`).toBe(401);
+
+        const wrong = await rawHttpRequest(server.port, {
+          method,
+          path: "/mcp",
+          headers: {
+            authorization: "Bearer definitely-wrong-token",
+            ...(method === "POST" ? { "content-type": "application/json" } : {})
+          },
+          body: method === "POST" ? initializeBody() : undefined
+        });
+        expect(wrong.status, `${method} with wrong auth`).toBe(401);
+      }
+
+      const valid = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(valid.status).toBe(200);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("serves only minimal unauthenticated liveness on /health", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const response = await rawHttpRequest(server.port, { path: "/health" });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toEqual({ ok: true });
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("keeps bridge_health free of secrets, raw paths and process internals", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const connection = await connectMcp(server.port, VALID_TOKEN);
+      try {
+        const result = await connection.client.callTool({ name: "bridge_health", arguments: {} });
+        const serialized = JSON.stringify(result);
+        expect(serialized).not.toContain(VALID_TOKEN);
+        expect(serialized).not.toContain(BACKEND_PASSWORD);
+        expect(serialized).not.toContain(base.projectDir);
+        expect(serialized).not.toContain(base.mock.url);
+        expect(serialized).not.toMatch(/allowedRoots|managedProcesses|tokenPreview|ChildProcess/i);
+      } finally {
+        await connection.close();
+      }
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("uses stateless JSON Streamable HTTP without an MCP session id", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const response = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers["mcp-session-id"]).toBeUndefined();
+      expect(String(response.headers["content-type"])).toContain("application/json");
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("returns 405 with Allow: POST for GET and DELETE when authenticated", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      for (const method of ["GET", "DELETE"] as const) {
+        const response = await rawHttpRequest(server.port, {
+          method,
+          path: "/mcp",
+          headers: {
+            authorization: `Bearer ${VALID_TOKEN}`,
+            accept: "application/json, text/event-stream"
+          }
+        });
+        expect(response.status, method).toBe(405);
+        expect(String(response.headers.allow ?? "").toUpperCase()).toContain("POST");
+      }
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("exposes only safe read-only tools during stage 1", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const connection = await connectMcp(server.port, VALID_TOKEN);
+      try {
+        const listed = await connection.client.listTools();
+        const names = listed.tools.map((tool) => tool.name).sort();
+        expect(names).toEqual(["bridge_health", "list_projects"]);
+        for (const tool of listed.tools) {
+          expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
+          expect("execution" in tool, tool.name).toBe(false);
+        }
+      } finally {
+        await connection.close();
+      }
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("enforces Host allowlist and accepts a JSON request up to the 256 KiB limit", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const badHost = await rawHttpRequest(server.port, {
+        path: "/health",
+        headers: { host: "evil.example" }
+      });
+      expect(badHost.status).toBe(403);
+
+      const large = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody(150 * 1024)
+      });
+      expect(large.status).toBe(200);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
+  it("rejects an occupied port instead of silently falling back", async () => {
+    const base = await makeBase();
+    const blocker = createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(base.port, "127.0.0.1", () => resolve());
+    });
+    let started: TestServer | undefined;
+    try {
+      try {
+        started = await startWith(base, { autoPort: true });
+      } catch {
+        // expected: no fallback port
+      }
+      if (started) await started.close();
+      expect(started).toBeUndefined();
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      await base.mock.close();
+    }
+  });
+
+  it("lists configured projects by stable ID and name", async () => {
+    const base = await makeBase();
+    const server = await startWith(base);
+    try {
+      const connection = await connectMcp(server.port, VALID_TOKEN);
+      try {
+        const result = await connection.client.callTool({ name: "list_projects", arguments: {} });
+        const structured = result.structuredContent as {
+          projects?: Array<{ id: string; name: string; available: boolean }>;
+        };
+        expect(structured.projects).toEqual([{ id: PROJECT_ID, name: PROJECT_NAME, available: true }]);
+        expect(JSON.stringify(result)).not.toContain(VALID_TOKEN);
+      } finally {
+        await connection.close();
+      }
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+});

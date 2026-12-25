@@ -1,0 +1,211 @@
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadConfig } from "../../src/config/env.js";
+import {
+  BACKEND_PASSWORD,
+  PROJECT_ID,
+  PROJECT_NAME,
+  VALID_TOKEN,
+  makeProjectDir,
+  makeTempDir,
+  validConfigObject,
+  writeJson,
+  type FixtureProject
+} from "./helpers.js";
+
+type ExpectedRuntimeConfig = {
+  server?: { host: string; port: number; allowedHosts: string[] };
+  auth?: { token?: string };
+  projects?: FixtureProject[];
+  opencode?: { baseUrl: string; username: string; password: string };
+  instructions?: { text: string; source: "default" | "override" };
+};
+
+const tempDirs: string[] = [];
+
+async function tempDir(): Promise<string> {
+  const dir = await makeTempDir("stage1-config-");
+  tempDirs.push(dir);
+  return dir;
+}
+
+function actualConfig(value: unknown): ExpectedRuntimeConfig {
+  return value as ExpectedRuntimeConfig;
+}
+
+beforeEach(() => {
+  vi.stubEnv("OPENCODE_SERVER_PASSWORD", BACKEND_PASSWORD);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+afterAll(async () => {
+  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe("stage 1 configuration", () => {
+  it("loads server, backend, auth, projects and instructions from an explicit JSON config", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "gateway.config.json");
+    await writeJson(configPath, validConfigObject({ projectDir }));
+
+    const config = actualConfig(loadConfig(["--config", configPath]));
+
+    expect(config.server).toMatchObject({
+      host: "127.0.0.1",
+      port: 8787,
+      allowedHosts: ["127.0.0.1", "localhost"]
+    });
+    expect(config.auth?.token).toBe(VALID_TOKEN);
+    expect(config.projects).toEqual([
+      { id: PROJECT_ID, name: PROJECT_NAME, directory: projectDir }
+    ]);
+    expect(config.opencode).toMatchObject({
+      baseUrl: "http://127.0.0.1:4096",
+      username: "opencode",
+      password: BACKEND_PASSWORD
+    });
+    expect(typeof config.instructions?.text).toBe("string");
+    expect(config.instructions?.source).toBe("default");
+  });
+
+  it("applies CLI > env > config > defaults precedence", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "gateway.config.json");
+    await writeJson(configPath, validConfigObject({ projectDir, port: 8100 }));
+
+    vi.stubEnv("OPENCODE_GATEWAY_PORT", "8200");
+    expect(actualConfig(loadConfig(["--config", configPath, "--port", "8300"])).server?.port).toBe(
+      8300
+    );
+    expect(actualConfig(loadConfig(["--config", configPath])).server?.port).toBe(8200);
+
+    vi.unstubAllEnvs();
+    vi.stubEnv("OPENCODE_SERVER_PASSWORD", BACKEND_PASSWORD);
+    expect(actualConfig(loadConfig(["--config", configPath])).server?.port).toBe(8100);
+  });
+
+  it("fails clearly when the configured file is missing or is not valid JSON", async () => {
+    const root = await tempDir();
+    expect(() => loadConfig(["--config", join(root, "missing.json")])).toThrow(/config|file/i);
+
+    const invalidPath = join(root, "invalid.json");
+    await writeFile(invalidPath, "{not-json", "utf8");
+    expect(() => loadConfig(["--config", invalidPath])).toThrow();
+  });
+
+  it("rejects a config with no projects", async () => {
+    const root = await tempDir();
+    const configPath = join(root, "gateway.config.json");
+    const projectDir = await makeProjectDir(root);
+    await writeJson(configPath, {
+      ...validConfigObject({ projectDir }),
+      projects: []
+    });
+    expect(() => loadConfig(["--config", configPath])).toThrow(/project/i);
+  });
+
+  it("rejects duplicate project IDs and duplicate canonical directories", async () => {
+    const root = await tempDir();
+    const firstDir = await makeProjectDir(root, "first");
+    const secondDir = await makeProjectDir(root, "second");
+
+    const duplicateIdPath = join(root, "duplicate-id.json");
+    await writeJson(duplicateIdPath, {
+      ...validConfigObject({ projectDir: firstDir }),
+      projects: [
+        { id: "same-id", name: "First", directory: firstDir },
+        { id: "same-id", name: "Second", directory: secondDir }
+      ]
+    });
+    expect(() => loadConfig(["--config", duplicateIdPath])).toThrow(/duplicate|project/i);
+
+    const duplicateDirectoryPath = join(root, "duplicate-directory.json");
+    await writeJson(duplicateDirectoryPath, {
+      ...validConfigObject({ projectDir: firstDir }),
+      projects: [
+        { id: "first-id", name: "First", directory: firstDir },
+        { id: "second-id", name: "Second", directory: firstDir }
+      ]
+    });
+    expect(() => loadConfig(["--config", duplicateDirectoryPath])).toThrow(
+      /duplicate|canonical|directory|project/i
+    );
+  });
+
+  it("rejects relative and nonexistent project directories", async () => {
+    const root = await tempDir();
+    const relativePath = join(root, "relative.json");
+    await writeJson(relativePath, {
+      ...validConfigObject({ projectDir: root }),
+      projects: [{ id: "relative", name: "Relative", directory: "relative/project" }]
+    });
+    expect(() => loadConfig(["--config", relativePath])).toThrow(/absolute|directory|project/i);
+
+    const missingPath = join(root, "missing-project.json");
+    await writeJson(missingPath, {
+      ...validConfigObject({ projectDir: root }),
+      projects: [{ id: "missing", name: "Missing", directory: join(root, "does-not-exist") }]
+    });
+    expect(() => loadConfig(["--config", missingPath])).toThrow(/exist|directory|project/i);
+  });
+
+  it("rejects non-loopback backend URLs", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "remote-backend.json");
+    await writeJson(configPath, validConfigObject({ projectDir, backendUrl: "http://example.com:4096" }));
+    expect(() => loadConfig(["--config", configPath])).toThrow(/loopback|backend|url/i);
+  });
+
+  it("requires a strong MCP token and backend password without echoing secrets", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+
+    const missingTokenPath = join(root, "missing-token.json");
+    await writeJson(missingTokenPath, validConfigObject({ projectDir, token: null }));
+    expect(() => loadConfig(["--config", missingTokenPath])).toThrow(/token|auth/i);
+
+    const weakSentinel = "SHORT_SECRET_SENTINEL";
+    const weakTokenPath = join(root, "weak-token.json");
+    await writeJson(weakTokenPath, validConfigObject({ projectDir, token: weakSentinel }));
+    let message = "";
+    try {
+      loadConfig(["--config", weakTokenPath]);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toMatch(/token|32|length/i);
+    expect(message).not.toContain(weakSentinel);
+    expect(message).not.toContain(BACKEND_PASSWORD);
+
+    vi.stubEnv("OPENCODE_SERVER_PASSWORD", "");
+    const passwordPath = join(root, "missing-password.json");
+    await writeJson(passwordPath, validConfigObject({ projectDir }));
+    expect(() => loadConfig(["--config", passwordPath])).toThrow(/password|auth/i);
+  });
+
+  it("rejects legacy v1 env, legacy CLI options and CLI secrets with migration guidance", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "gateway.config.json");
+    await writeJson(configPath, validConfigObject({ projectDir }));
+
+    vi.stubEnv("OPENCODE_BRIDGE_TOKEN", "legacy-token-sentinel");
+    expect(() => loadConfig(["--config", configPath])).toThrow(/migrat|legacy|OPENCODE_BRIDGE/i);
+    vi.unstubAllEnvs();
+    vi.stubEnv("OPENCODE_SERVER_PASSWORD", BACKEND_PASSWORD);
+
+    expect(() => loadConfig(["--config", configPath, "--token", VALID_TOKEN])).toThrow(
+      /token|cli|secret/i
+    );
+    expect(() => loadConfig(["--config", configPath, "--allowed-roots", root])).toThrow(
+      /migrat|legacy|allowed-roots/i
+    );
+  });
+});

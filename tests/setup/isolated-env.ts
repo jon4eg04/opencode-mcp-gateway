@@ -3,6 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll } from "vitest";
 
+// Stage 1 transport tests start several in-process HTTP servers; the legacy server
+// registers a pair of process signal listeners per instance until it is refactored.
+process.setMaxListeners(30);
+
 const isolatedKeys = [
   "HOME",
   "USERPROFILE",
@@ -27,7 +31,13 @@ const isolatedKeys = [
   "OPENCODE_BRIDGE_STATE_DIR",
   "OPENCODE_BRIDGE_TUNNEL",
   "TAILSCALE_BIN",
-  "CLOUDFLARED_BIN"
+  "CLOUDFLARED_BIN",
+  "OPENCODE_GATEWAY_CONFIG",
+  "OPENCODE_GATEWAY_HOST",
+  "OPENCODE_GATEWAY_PORT",
+  "OPENCODE_GATEWAY_ALLOWED_HOSTS",
+  "OPENCODE_GATEWAY_TOKEN",
+  "OPENCODE_GATEWAY_INSTRUCTIONS_FILE"
 ] as const;
 
 const saved = new Map<string, string | undefined>();
