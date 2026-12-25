@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { UserError } from "../errors.js";
+
 export const MAX_INSTRUCTIONS_BYTES = 16 * 1024;
 export const DEFAULT_INSTRUCTIONS_PATH = fileURLToPath(
   new URL("../../MCP-INSTRUCTIONS.md", import.meta.url)
@@ -29,10 +31,10 @@ export function loadInstructions(
   try {
     buffer = readFileSync(path);
   } catch {
-    throw new Error(`Unable to read MCP instructions file: ${path}`);
+    throw new UserError(`Unable to read MCP instructions file: ${path}`);
   }
   if (buffer.length > MAX_INSTRUCTIONS_BYTES) {
-    throw new Error(
+    throw new UserError(
       `MCP instructions file exceeds the ${MAX_INSTRUCTIONS_BYTES} byte size limit`
     );
   }
@@ -41,10 +43,10 @@ export function loadInstructions(
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
   } catch {
-    throw new Error("MCP instructions file is not valid UTF-8");
+    throw new UserError("MCP instructions file is not valid UTF-8");
   }
   if (text.trim().length === 0) {
-    throw new Error("MCP instructions file must not be empty");
+    throw new UserError("MCP instructions file must not be empty");
   }
   return { source, path, text, bytes: buffer.length };
 }

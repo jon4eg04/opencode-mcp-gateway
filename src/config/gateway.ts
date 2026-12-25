@@ -1,9 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod/v4";
+import { UserError } from "../errors.js";
 import { loadInstructions, type LoadedInstructions } from "../mcp/instructions.js";
 import { validateProjects, type ProjectConfig } from "../security/projects.js";
-import { verifyProtectedFileSync } from "../security/secure-file.js";
+import { isLoopbackHostname } from "../security/loopback.js";
+import { readProtectedFileSync } from "../security/secure-file.js";
 
 export type BearerAuthConfig = {
   mode: "bearer";
@@ -135,17 +136,17 @@ function assertNoLegacyEnvironment(env: NodeJS.ProcessEnv): void {
     (key) => isLegacyEnvKey(key) && typeof env[key] === "string" && env[key] !== ""
   );
   if (legacy.length > 0) {
-    throw new Error(
+    throw new UserError(
       `Legacy environment variable(s) ${legacy.join(", ")} are not supported; migrate to the JSON gateway config and see docs/development/STAGE-1-DESIGN.md`
     );
   }
 }
 
 function parsePort(value: string, source: string): number {
-  if (!/^\d+$/.test(value)) throw new Error(`${source} must be an integer port`);
+  if (!/^\d+$/.test(value)) throw new UserError(`${source} must be an integer port`);
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${source} must be between 1 and 65535`);
+    throw new UserError(`${source} must be between 1 and 65535`);
   }
   return port;
 }
@@ -159,23 +160,23 @@ export function parseCliOptions(
     const raw = argv[i];
     if (!raw) continue;
     if (!raw.startsWith("--")) {
-      throw new Error(`Unexpected positional argument: ${raw}`);
+      throw new UserError(`Unexpected positional argument: ${raw}`);
     }
     const withoutPrefix = raw.slice(2);
     const eq = withoutPrefix.indexOf("=");
     const key = eq >= 0 ? withoutPrefix.slice(0, eq) : withoutPrefix;
     const inlineValue = eq >= 0 ? withoutPrefix.slice(eq + 1) : undefined;
     if (LEGACY_CLI_FLAGS.has(key)) {
-      throw new Error(
+      throw new UserError(
         `Legacy option --${key} is not supported; migrate to the JSON gateway config`
       );
     }
     if (!allowedKeys.has(key)) {
-      throw new Error(`Unknown or disallowed CLI option: --${key}`);
+      throw new UserError(`Unknown or disallowed CLI option: --${key}`);
     }
     if (key === "force") {
       if (inlineValue !== undefined && !["true", "false"].includes(inlineValue)) {
-        throw new Error("--force accepts no value or true/false");
+        throw new UserError("--force accepts no value or true/false");
       }
       options.force = inlineValue === undefined ? true : inlineValue === "true";
       continue;
@@ -184,12 +185,12 @@ export function parseCliOptions(
     if (value === undefined) {
       const next = argv[i + 1];
       if (next === undefined || next.startsWith("--")) {
-        throw new Error(`Option --${key} requires a value`);
+        throw new UserError(`Option --${key} requires a value`);
       }
       value = next;
       i += 1;
     }
-    if (value.length === 0) throw new Error(`Option --${key} requires a non-empty value`);
+    if (value.length === 0) throw new UserError(`Option --${key} requires a non-empty value`);
     switch (key) {
       case "config":
         options.configPath = value;
@@ -210,35 +211,30 @@ export function parseCliOptions(
         options.opencodeUrl = value;
         break;
       default:
-        throw new Error(`Unknown CLI option: --${key}`);
+        throw new UserError(`Unknown CLI option: --${key}`);
     }
   }
   return options;
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "localhost" || host === "::1" || host.startsWith("127.");
 }
 
 function parseUrl(value: string, label: string): URL {
   try {
     return new URL(value);
   } catch {
-    throw new Error(`Invalid ${label} URL`);
+    throw new UserError(`Invalid ${label} URL`);
   }
 }
 
 function validateLoopbackBackendUrl(value: string): string {
   const url = parseUrl(value, "OpenCode backend");
   if (url.protocol !== "http:" || !isLoopbackHostname(url.hostname)) {
-    throw new Error("OpenCode backend URL must use http on a loopback host");
+    throw new UserError("OpenCode backend URL must use http on a loopback host");
   }
   if (url.username || url.password) {
-    throw new Error("OpenCode backend URL must not contain credentials");
+    throw new UserError("OpenCode backend URL must not contain credentials");
   }
   if (url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) {
-    throw new Error("OpenCode backend URL must not contain a path, query or fragment");
+    throw new UserError("OpenCode backend URL must not contain a path, query or fragment");
   }
   return value.replace(/\/$/, "");
 }
@@ -247,10 +243,10 @@ function validateOriginUrl(value: string, label: string, allowHttpLoopback: bool
   const url = parseUrl(value, label);
   const loopback = allowHttpLoopback && url.protocol === "http:" && isLoopbackHostname(url.hostname);
   if (url.protocol !== "https:" && !loopback) {
-    throw new Error(`${label} URL must use https (http is allowed only on loopback)`);
+    throw new UserError(`${label} URL must use https (http is allowed only on loopback)`);
   }
   if (url.username || url.password) {
-    throw new Error(`${label} URL must not contain credentials`);
+    throw new UserError(`${label} URL must not contain credentials`);
   }
   return value;
 }
@@ -263,34 +259,37 @@ function resolveAuth(
   const mode = rawAuth?.mode ?? (rawAuth?.token !== undefined ? "bearer" : undefined);
   if (mode === "oauth2") {
     if (envToken) {
-      throw new Error("OPENCODE_GATEWAY_TOKEN cannot be combined with OAuth auth mode");
+      throw new UserError("OPENCODE_GATEWAY_TOKEN cannot be combined with OAuth auth mode");
     }
-    if (rawAuth?.token) throw new Error("OAuth auth mode must not define a static token");
-    if (!rawAuth?.resource) throw new Error("OAuth auth.resource is required");
+    if (rawAuth?.token) throw new UserError("OAuth auth mode must not define a static token");
+    if (!rawAuth?.resource) throw new UserError("OAuth auth.resource is required");
     const resource = validateOriginUrl(rawAuth.resource, "OAuth resource", true);
     if (!rawAuth.authorizationServers || rawAuth.authorizationServers.length === 0) {
-      throw new Error("OAuth auth.authorizationServers must contain at least one server");
+      throw new UserError("OAuth auth.authorizationServers must contain at least one server");
+    }
+    if (rawAuth.authorizationServers.length !== 1) {
+      throw new UserError("R1 supports exactly one OAuth authorization server");
     }
     const authorizationServers = rawAuth.authorizationServers.map((server) =>
       validateOriginUrl(server, "OAuth authorization server", true)
     );
     if (!rawAuth.allowedSubjects || rawAuth.allowedSubjects.length === 0) {
-      throw new Error("OAuth auth.allowedSubjects must explicitly allow at least one owner identity");
+      throw new UserError("OAuth auth.allowedSubjects must explicitly allow at least one owner identity");
     }
     const allowedSubjects: OAuthAllowedSubject[] = rawAuth.allowedSubjects.map((entry) => {
       const issuer = validateOriginUrl(entry.issuer, "OAuth allowed subject issuer", true);
       if (!authorizationServers.includes(issuer)) {
-        throw new Error("OAuth allowed subject issuer must be one of authorizationServers");
+        throw new UserError("OAuth allowed subject issuer must be one of authorizationServers");
       }
       const subject = entry.subject.trim();
-      if (!subject) throw new Error("OAuth allowed subject must not be empty");
+      if (!subject) throw new UserError("OAuth allowed subject must not be empty");
       return { issuer, subject };
     });
     const audience = rawAuth.audience?.trim() || resource;
-    if (!audience) throw new Error("OAuth audience must not be empty");
+    if (!audience) throw new UserError("OAuth audience must not be empty");
     const requiredScopes = [...new Set((rawAuth.requiredScopes ?? []).map((s) => s.trim()))];
     if (requiredScopes.some((scope) => !scope)) {
-      throw new Error("OAuth requiredScopes must contain non-empty scope names");
+      throw new UserError("OAuth requiredScopes must contain non-empty scope names");
     }
     const jwksUri = rawAuth.jwksUri
       ? validateOriginUrl(rawAuth.jwksUri, "OAuth JWKS", true)
@@ -307,14 +306,14 @@ function resolveAuth(
   }
 
   if (rawAuth?.resource || rawAuth?.authorizationServers || rawAuth?.allowedSubjects) {
-    throw new Error("OAuth fields require auth.mode = oauth2");
+    throw new UserError("OAuth fields require auth.mode = oauth2");
   }
   const token = envToken ?? rawAuth?.token;
   if (!token) {
-    throw new Error("MCP auth token is required (auth.token or OPENCODE_GATEWAY_TOKEN)");
+    throw new UserError("MCP auth token is required (auth.token or OPENCODE_GATEWAY_TOKEN)");
   }
   if (Buffer.byteLength(token, "utf8") < 32) {
-    throw new Error("MCP auth token must be at least 32 bytes");
+    throw new UserError("MCP auth token must be at least 32 bytes");
   }
   return { mode: "bearer", token };
 }
@@ -334,32 +333,28 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): GatewayConfi
   );
   const configPathRaw = cli.configPath ?? env.OPENCODE_GATEWAY_CONFIG?.trim();
   if (!configPathRaw) {
-    throw new Error("Configuration file is required (--config or OPENCODE_GATEWAY_CONFIG)");
+    throw new UserError("Configuration file is required (--config or OPENCODE_GATEWAY_CONFIG)");
   }
   const configPath = resolve(configPathRaw);
-  if (!existsSync(configPath)) {
-    throw new Error(`Configuration file not found: ${configPath}`);
-  }
-  verifyProtectedFileSync(configPath);
-
+  const text = readProtectedFileSync(configPath);
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(readFileSync(configPath, "utf8"));
+    parsedJson = JSON.parse(text);
   } catch {
-    throw new Error(`Configuration file is not valid JSON: ${configPath}`);
+    throw new UserError(`Configuration file is not valid JSON: ${configPath}`);
   }
   let raw: z.infer<typeof fileSchema>;
   try {
     raw = fileSchema.parse(parsedJson);
   } catch (error) {
     if (error instanceof z.ZodError) {
-      throw new Error(`Invalid configuration: ${formatZodError(error)}`);
+      throw new UserError(`Invalid configuration: ${formatZodError(error)}`);
     }
     throw error;
   }
 
   const host = cli.host ?? env.OPENCODE_GATEWAY_HOST?.trim() ?? raw.server?.host ?? "127.0.0.1";
-  if (!host) throw new Error("Server host must not be empty");
+  if (!host) throw new UserError("Server host must not be empty");
   const port =
     cli.port ??
     (env.OPENCODE_GATEWAY_PORT?.trim()
@@ -378,13 +373,13 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): GatewayConfi
     )
   ];
   if (allowedHosts.length === 0) {
-    throw new Error("At least one allowed Host must be configured");
+    throw new UserError("At least one allowed Host must be configured");
   }
 
   const username = env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
   const password = env.OPENCODE_SERVER_PASSWORD;
   if (!password) {
-    throw new Error("OPENCODE_SERVER_PASSWORD is required for OpenCode Basic Auth");
+    throw new UserError("OPENCODE_SERVER_PASSWORD is required for OpenCode Basic Auth");
   }
   const baseUrl = validateLoopbackBackendUrl(
     cli.opencodeUrl ?? env.OPENCODE_BASE_URL?.trim() ?? raw.opencode.baseUrl

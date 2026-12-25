@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
+import { UserError } from "../errors.js";
 import {
   createProtectedFile,
   replaceProtectedFile,
@@ -43,9 +44,27 @@ export function buildInitialConfigObject(): Record<string, unknown> {
 
 export async function initConfig(options: InitConfigOptions): Promise<InitConfigResult> {
   const configPath = resolve(options.configPath);
-  const exists = existsSync(configPath);
+  let existingInfo: ReturnType<typeof lstatSync> | undefined;
+  try {
+    existingInfo = lstatSync(configPath);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code !== "ENOENT") {
+      throw new UserError(`Config path cannot be inspected safely: ${configPath}`);
+    }
+  }
+  if (existingInfo?.isSymbolicLink()) {
+    throw new UserError("Config file is not private: symbolic links are not allowed");
+  }
+  if (existingInfo && !existingInfo.isFile()) {
+    throw new UserError("Config path is not a regular file");
+  }
+  const exists = Boolean(existingInfo);
   if (exists && !options.force) {
-    throw new Error(
+    throw new UserError(
       `Config already exists: ${configPath}. Use --force to overwrite a protected config explicitly.`
     );
   }

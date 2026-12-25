@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -25,6 +25,10 @@ function privateAcl(): WindowsAcl {
 function fakeOps(overrides: Partial<WindowsAclOps> = {}): WindowsAclOps {
   return {
     getCurrentUserSid: async () => CURRENT_SID,
+    createPrivateDirectory: async (dirPath) => {
+      await mkdir(dirPath, { recursive: true });
+    },
+    readEffectiveDirectoryAcl: async () => privateAcl(),
     restrictToUser: async () => undefined,
     readEffectiveAcl: async () => privateAcl(),
     ...overrides
@@ -134,6 +138,24 @@ describe("stage 1 protected config file", () => {
       expect(await readFile(path, "utf8")).toBe('{"old":true}');
       const entries = await import("node:fs/promises").then((fs) => fs.readdir(root));
       expect(entries).toEqual(["gateway.config.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates no file before the temporary directory ACL is verified", async () => {
+    const root = await mkdtemp(join(tmpdir(), "stage1-acl-dir-"));
+    const path = join(root, "gateway.config.json");
+    try {
+      let fileExistedBeforeDirectoryVerification: boolean | undefined;
+      const ops = fakeOps({
+        readEffectiveDirectoryAcl: async (dirPath) => {
+          fileExistedBeforeDirectoryVerification = existsSync(join(dirPath, "config.json"));
+          return privateAcl();
+        }
+      });
+      await createProtectedFile(path, '{"ok":true}', { platform: "win32", aclOps: ops });
+      expect(fileExistedBeforeDirectoryVerification).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -54,6 +54,22 @@ describe("stage 1 scope path characterization", () => {
     }
   });
 
+  it("rejects a dangling link component instead of treating it as a missing path", async () => {
+    const root = await mkdtemp(join(tmpdir(), "stage1-dangling-"));
+    const outside = await mkdtemp(join(tmpdir(), "stage1-dangling-out-"));
+    const project = await realpath(root);
+    const registry = new ProjectRegistry([{ id: "p", name: "P", directory: project }]);
+    try {
+      await symlink(outside, join(root, "dangling"), process.platform === "win32" ? "junction" : "dir");
+      await rm(outside, { recursive: true, force: true });
+      expect(() => registry.resolveRelativePath("p", "dangling/file.txt")).toThrow(
+        /link|resolve|escape|canonical/i
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects traversal and symlink/junction escape outside the allowed root", async () => {
     const root = await mkdtemp(join(tmpdir(), "stage1-scope-"));
     const outside = await mkdtemp(join(tmpdir(), "stage1-outside-"));

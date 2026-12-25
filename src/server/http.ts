@@ -4,6 +4,7 @@ import process from "node:process";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { hostHeaderValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { UserError } from "../errors.js";
 import type { GatewayConfig, OAuthAuthConfig } from "../config/gateway.js";
 import { createBridgeMcpServer } from "../mcp/tools.js";
 import { ProjectRegistry } from "../security/projects.js";
@@ -109,15 +110,15 @@ export async function startHttpServer(runtime: BridgeRuntime): Promise<Server> {
   const config = runtime.config;
   const auth = config.auth;
   if (!auth) {
-    throw new Error("MCP authentication is required; configure auth.token or OAuth");
+    throw new UserError("MCP authentication is required; configure auth.token or OAuth");
   }
   if (auth.mode !== "oauth2") {
     if (typeof auth.token !== "string" || Buffer.byteLength(auth.token, "utf8") < 32) {
-      throw new Error("MCP Bearer token is required and must be at least 32 bytes");
+      throw new UserError("MCP Bearer token is required and must be at least 32 bytes");
     }
   }
   if (!config.instructions || typeof config.instructions.text !== "string" || !config.instructions.text.trim()) {
-    throw new Error("MCP Server Instructions must be loaded before starting the Gateway");
+    throw new UserError("MCP Server Instructions must be loaded before starting the Gateway");
   }
 
   const host = serverHostFor(config);

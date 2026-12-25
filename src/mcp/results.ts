@@ -56,8 +56,7 @@ export async function safeTool<T extends JsonValue>(
     if (error instanceof ToolError) {
       return errorResult(error.code, error.message, error.retryable);
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return errorResult("UNKNOWN", message, false);
+    return errorResult("UNKNOWN", "Unexpected tool failure", false);
   }
 }
 

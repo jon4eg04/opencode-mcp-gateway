@@ -1,4 +1,4 @@
-import { rm, writeFile } from "node:fs/promises";
+import { rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/env.js";
@@ -202,6 +202,65 @@ describe("stage 1 configuration", () => {
     // Default file creation leaves inherited/unprotected permissions on both supported platforms.
 
     expect(() => loadConfig(["--config", configPath])).toThrow(/permission|acl|private|protect/i);
+  });
+
+  it("accepts strict IPv4/IPv6 loopback and rejects DNS names beginning with 127", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const validPath = join(root, "loopback-ipv6.json");
+    await writeJson(validPath, validConfigObject({ projectDir, backendUrl: "http://[::1]:4096" }));
+    expect(() => loadConfig(["--config", validPath])).not.toThrow();
+
+    for (const badUrl of [
+      "http://127.evil.example:4096",
+      "http://127.0.0.1.evil.example:4096",
+      "http://localhost.evil.example:4096"
+    ]) {
+      const badPath = join(root, `bad-${Math.random().toString(16).slice(2)}.json`);
+      await writeJson(badPath, validConfigObject({ projectDir, backendUrl: badUrl }));
+      expect(() => loadConfig(["--config", badPath]), badUrl).toThrow(/loopback|backend/i);
+    }
+
+    const badOAuthPath = join(root, "bad-oauth-resource.json");
+    await writeJson(badOAuthPath, {
+      ...validConfigObject({ projectDir, token: null }),
+      auth: {
+        mode: "oauth2",
+        resource: "http://127.evil.example/mcp",
+        authorizationServers: ["https://auth.example"],
+        allowedSubjects: [{ issuer: "https://auth.example", subject: "owner-1" }]
+      }
+    });
+    expect(() => loadConfig(["--config", badOAuthPath])).toThrow(/loopback|https|resource/i);
+  });
+
+  it("rejects multiple OAuth authorization servers in R1", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "oauth-multiple-servers.json");
+    await writeJson(configPath, {
+      ...validConfigObject({ projectDir, token: null }),
+      auth: {
+        mode: "oauth2",
+        resource: "http://127.0.0.1:8787/mcp",
+        authorizationServers: ["https://auth-a.example", "https://auth-b.example"],
+        allowedSubjects: [{ issuer: "https://auth-a.example", subject: "owner-1" }]
+      }
+    });
+    expect(() => loadConfig(["--config", configPath])).toThrow(
+      /one|single|authorization server/i
+    );
+  });
+
+  it("rejects a config path that is a symlink on POSIX", async () => {
+    if (process.platform === "win32") return;
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const realPath = join(root, "real-config.json");
+    await writeJson(realPath, validConfigObject({ projectDir }));
+    const linkPath = join(root, "config-link.json");
+    await symlink(realPath, linkPath);
+    expect(() => loadConfig(["--config", linkPath])).toThrow(/private|symlink|link/i);
   });
 
   it("rejects a config with no projects", async () => {

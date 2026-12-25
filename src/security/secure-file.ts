@@ -2,16 +2,22 @@ import { execFile, execFileSync } from "node:child_process";
 import {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
   renameSync,
-  statSync,
+  rmSync,
   unlinkSync,
   writeSync
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import type { Stats } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { UserError } from "../errors.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +36,8 @@ export type WindowsAcl = {
 
 export type WindowsAclOps = {
   getCurrentUserSid: () => Promise<string>;
+  createPrivateDirectory: (dirPath: string, sid: string) => Promise<void>;
+  readEffectiveDirectoryAcl: (dirPath: string) => Promise<WindowsAcl>;
   restrictToUser: (filePath: string, sid: string) => Promise<void>;
   readEffectiveAcl: (filePath: string) => Promise<WindowsAcl>;
 };
@@ -39,12 +47,73 @@ export type ProtectedFileOptions = {
   aclOps?: WindowsAclOps;
 };
 
-function windowsPowerShellEnv(filePath: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, ACL_PROBE_PATH: filePath };
+function windowsPowerShellEnv(
+  targetPath: string,
+  extra: NodeJS.ProcessEnv = {}
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, ACL_PROBE_PATH: targetPath };
   // GitHub's pwsh shell exports a PSModulePath that can make Windows PowerShell
   // 5.1 fail to load its modules. Let powershell.exe use its own module path.
   delete env.PSModulePath;
   return env;
+}
+
+function aclReadScript(targetKind: "file" | "directory"): string {
+  const getAccess =
+    targetKind === "file"
+      ? "[System.IO.File]::GetAccessControl($env:ACL_PROBE_PATH)"
+      : "[System.IO.Directory]::GetAccessControl($env:ACL_PROBE_PATH)";
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$acl = ${getAccess}`,
+    "$rules = @($acl.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
+    "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
+  ].join("; ");
+}
+
+function parseAclJson(stdout: string): WindowsAcl {
+  const parsed = JSON.parse(stdout.trim()) as {
+    protected?: unknown;
+    ownerSid?: unknown;
+    rules?: WindowsAclRule | WindowsAclRule[] | null;
+  };
+  const rules =
+    parsed.rules === null || parsed.rules === undefined
+      ? []
+      : Array.isArray(parsed.rules)
+        ? parsed.rules
+        : [parsed.rules];
+  return {
+    protected: parsed.protected === true,
+    ownerSid: typeof parsed.ownerSid === "string" ? parsed.ownerSid : "",
+    rules
+  };
+}
+
+function fileRestrictionScript(): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:ACL_TARGET_SID)",
+    "$acl = [System.Security.AccessControl.FileSecurity]::new()",
+    "$acl.SetAccessRuleProtection($true, $false)",
+    "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
+    "$acl.AddAccessRule($rule)",
+    "$acl.SetOwner($sid)",
+    "[System.IO.File]::SetAccessControl($env:ACL_PROBE_PATH, $acl)"
+  ].join("; ");
+}
+
+function directoryRestrictionScript(): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:ACL_TARGET_SID)",
+    "$acl = [System.Security.AccessControl.DirectorySecurity]::new()",
+    "$acl.SetAccessRuleProtection($true, $false)",
+    "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)",
+    "$acl.AddAccessRule($rule)",
+    "$acl.SetOwner($sid)",
+    "[System.IO.Directory]::SetAccessControl($env:ACL_PROBE_PATH, $acl)"
+  ].join("; ");
 }
 
 function defaultWindowsAclOps(): WindowsAclOps {
@@ -56,23 +125,36 @@ function defaultWindowsAclOps(): WindowsAclOps {
         { timeout: 10_000, windowsHide: true }
       );
       const match = stdout.match(/S-1-\d+(?:-\d+)+/);
-      if (!match) throw new Error("Unable to determine the current Windows user SID");
+      if (!match) throw new UserError("Unable to determine the current Windows user SID");
       return match[0];
     },
-    restrictToUser: async (filePath, sid) => {
-      const script = [
-        "$ErrorActionPreference = 'Stop'",
-        "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:ACL_TARGET_SID)",
-        "$acl = [System.Security.AccessControl.FileSecurity]::new()",
-        "$acl.SetAccessRuleProtection($true, $false)",
-        "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)",
-        "$acl.AddAccessRule($rule)",
-        "$acl.SetOwner($sid)",
-        "[System.IO.File]::SetAccessControl($env:ACL_PROBE_PATH, $acl)"
-      ].join("; ");
+    createPrivateDirectory: async (dirPath, sid) => {
       await execFileAsync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", script],
+        ["-NoProfile", "-NonInteractive", "-Command", directoryRestrictionScript()],
+        {
+          env: windowsPowerShellEnv(dirPath, { ACL_TARGET_SID: sid }),
+          timeout: 10_000,
+          windowsHide: true
+        }
+      );
+    },
+    readEffectiveDirectoryAcl: async (dirPath) => {
+      const { stdout } = await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", aclReadScript("directory")],
+        {
+          env: windowsPowerShellEnv(dirPath),
+          timeout: 10_000,
+          windowsHide: true
+        }
+      );
+      return parseAclJson(stdout);
+    },
+    restrictToUser: async (filePath, sid) => {
+      await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", fileRestrictionScript()],
         {
           env: windowsPowerShellEnv(filePath, { ACL_TARGET_SID: sid }),
           timeout: 10_000,
@@ -81,37 +163,16 @@ function defaultWindowsAclOps(): WindowsAclOps {
       );
     },
     readEffectiveAcl: async (filePath) => {
-      const script = [
-        "$ErrorActionPreference = 'Stop'",
-        "$acl = [System.IO.File]::GetAccessControl($env:ACL_PROBE_PATH)",
-        "$rules = @($acl.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
-        "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
-      ].join("; ");
       const { stdout } = await execFileAsync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", script],
+        ["-NoProfile", "-NonInteractive", "-Command", aclReadScript("file")],
         {
           env: windowsPowerShellEnv(filePath),
           timeout: 10_000,
           windowsHide: true
         }
       );
-      const parsed = JSON.parse(stdout.trim()) as {
-        protected?: unknown;
-        ownerSid?: unknown;
-        rules?: WindowsAclRule | WindowsAclRule[] | null;
-      };
-      const rules =
-        parsed.rules === null || parsed.rules === undefined
-          ? []
-          : Array.isArray(parsed.rules)
-            ? parsed.rules
-            : [parsed.rules];
-      return {
-        protected: parsed.protected === true,
-        ownerSid: typeof parsed.ownerSid === "string" ? parsed.ownerSid : "",
-        rules
-      };
+      return parseAclJson(stdout);
     }
   };
 }
@@ -132,10 +193,10 @@ function windowsAclPrivacyReasons(acl: WindowsAcl, expectedSid: string): string[
   return reasons;
 }
 
-function isWindowsAclPrivateWithReasons(acl: WindowsAcl, expectedSid: string): {
-  ok: boolean;
-  reasons: string[];
-} {
+function isWindowsAclPrivateWithReasons(
+  acl: WindowsAcl,
+  expectedSid: string
+): { ok: boolean; reasons: string[] } {
   const reasons = windowsAclPrivacyReasons(acl, expectedSid);
   return { ok: reasons.length === 0, reasons };
 }
@@ -152,15 +213,29 @@ function removeQuietly(path: string): void {
   }
 }
 
-async function verifyWindowsFile(
-  filePath: string,
-  aclOps: WindowsAclOps
-): Promise<string> {
+function ensureRegularNonSymlinkFile(filePath: string): Stats {
+  let info: Stats;
+  try {
+    info = lstatSync(filePath) as Stats;
+  } catch {
+    throw new UserError(`Configuration file does not exist: ${filePath}`);
+  }
+  if (info.isSymbolicLink()) {
+    throw new UserError("Config file is not private: symbolic links are not allowed");
+  }
+  if (!info.isFile()) {
+    throw new UserError("Config file is not private: a regular file is required");
+  }
+  return info;
+}
+
+async function verifyWindowsFile(filePath: string, aclOps: WindowsAclOps): Promise<string> {
+  ensureRegularNonSymlinkFile(filePath);
   const sid = await aclOps.getCurrentUserSid();
   const acl = await aclOps.readEffectiveAcl(filePath);
   const verified = isWindowsAclPrivateWithReasons(acl, sid);
   if (!verified.ok) {
-    throw new Error(
+    throw new UserError(
       `Config file is not private: effective Windows ACL must be protected, owned by the current user, and allow only that user FullControl (${verified.reasons.join(", ")})`
     );
   }
@@ -168,14 +243,14 @@ async function verifyWindowsFile(
 }
 
 function verifyPosixFile(filePath: string): void {
-  const info = statSync(filePath);
+  const info = ensureRegularNonSymlinkFile(filePath);
   if ((info.mode & 0o077) !== 0) {
-    throw new Error(
+    throw new UserError(
       "Config file is not private: POSIX permissions must not grant access to group or other users"
     );
   }
   if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
-    throw new Error("Config file is not private: it must be owned by the current user");
+    throw new UserError("Config file is not private: it must be owned by the current user");
   }
 }
 
@@ -190,38 +265,71 @@ export async function createProtectedFile(
 
   if (platform === "win32") {
     const aclOps = options.aclOps ?? defaultWindowsAclOps();
-    // Create an empty file first: no secret is ever written before its DACL is verified.
-    const fd = openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    closeSync(fd);
+    const parent = dirname(target);
+    const tempDir = join(
+      parent,
+      `.${basename(target)}.private-${process.pid}-${Date.now()}-${Math.random()
+        .toString(16)
+        .slice(2)}`
+    );
     try {
+      mkdirSync(tempDir, { mode: 0o700 });
       const sid = await aclOps.getCurrentUserSid();
-      await aclOps.restrictToUser(target, sid);
-      const acl = await aclOps.readEffectiveAcl(target);
-      const verified = isWindowsAclPrivateWithReasons(acl, sid);
-      if (!verified.ok) {
-        throw new Error(
-          `Config file is not private: effective Windows ACL verification failed after restriction (${verified.reasons.join(", ")})`
+      await aclOps.createPrivateDirectory(tempDir, sid);
+      const dirAcl = await aclOps.readEffectiveDirectoryAcl(tempDir);
+      const dirVerified = isWindowsAclPrivateWithReasons(dirAcl, sid);
+      if (!dirVerified.ok) {
+        throw new UserError(
+          `Config file is not private: temporary directory ACL verification failed (${dirVerified.reasons.join(", ")})`
         );
       }
-      const contentFd = openSync(target, "r+");
+
+      // Create the file only inside the already verified private directory.
+      const tempFile = join(tempDir, "config.json");
+      const fd = openSync(tempFile, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      closeSync(fd);
+      await aclOps.restrictToUser(tempFile, sid);
+      const fileAcl = await aclOps.readEffectiveAcl(tempFile);
+      const fileVerified = isWindowsAclPrivateWithReasons(fileAcl, sid);
+      if (!fileVerified.ok) {
+        throw new UserError(
+          `Config file is not private: effective Windows ACL verification failed after restriction (${fileVerified.reasons.join(", ")})`
+        );
+      }
+
+      const contentFd = openSync(tempFile, "r+");
       try {
         writeSync(contentFd, content, 0, "utf8");
         fsyncSync(contentFd);
       } finally {
         closeSync(contentFd);
       }
+
+      // Hard-link creation is atomic and fails if the destination already exists.
+      linkSync(tempFile, target);
     } catch (error) {
-      removeQuietly(target);
-      throw error;
+      if (error instanceof UserError) throw error;
+      throw new UserError(
+        "Config file could not be created with a verified private Windows ACL"
+      );
+    } finally {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // best effort cleanup; temp files are private and contain no more than the protected config
+      }
     }
     return;
   }
 
   const fd = openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
   try {
-    const mode = statSync(target).mode & 0o777;
-    if ((mode & 0o077) !== 0) {
-      throw new Error("Created config file does not have private POSIX permissions");
+    const info = fstatSync(fd) as Stats;
+    if ((info.mode & 0o077) !== 0) {
+      throw new UserError("Created config file does not have private POSIX permissions");
+    }
+    if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
+      throw new UserError("Created config file is not owned by the current user");
     }
     writeSync(fd, content, 0, "utf8");
     fsyncSync(fd);
@@ -232,7 +340,8 @@ export async function createProtectedFile(
       // ignore close failure during cleanup
     }
     removeQuietly(target);
-    throw error;
+    if (error instanceof UserError) throw error;
+    throw new UserError("Config file could not be created with private POSIX permissions");
   }
   closeSync(fd);
 }
@@ -257,20 +366,14 @@ function currentUserSidSync(): string {
     windowsHide: true
   });
   const match = stdout.match(/S-1-\d+(?:-\d+)+/);
-  if (!match) throw new Error("Unable to determine the current Windows user SID");
+  if (!match) throw new UserError("Unable to determine the current Windows user SID");
   return match[0];
 }
 
-function readEffectiveAclSync(filePath: string): WindowsAcl {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$acl = [System.IO.File]::GetAccessControl($env:ACL_PROBE_PATH)",
-    "$rules = @($acl.Access | ForEach-Object { $rule = $_; $sid = $rule.IdentityReference.Value; try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; [pscustomobject]@{ type = $rule.AccessControlType.ToString(); sid = $sid; rights = $rule.FileSystemRights.ToString(); inherited = $rule.IsInherited } })",
-    "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
-  ].join("; ");
+function readEffectiveAclSync(filePath: string, targetKind: "file" | "directory" = "file"): WindowsAcl {
   const stdout = execFileSync(
     "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
+    ["-NoProfile", "-NonInteractive", "-Command", aclReadScript(targetKind)],
     {
       env: windowsPowerShellEnv(filePath),
       encoding: "utf8",
@@ -278,38 +381,65 @@ function readEffectiveAclSync(filePath: string): WindowsAcl {
       windowsHide: true
     }
   );
-  const parsed = JSON.parse(stdout.trim()) as {
-    protected?: unknown;
-    ownerSid?: unknown;
-    rules?: WindowsAclRule | WindowsAclRule[] | null;
-  };
-  const rules =
-    parsed.rules === null || parsed.rules === undefined
-      ? []
-      : Array.isArray(parsed.rules)
-        ? parsed.rules
-        : [parsed.rules];
-  return {
-    protected: parsed.protected === true,
-    ownerSid: typeof parsed.ownerSid === "string" ? parsed.ownerSid : "",
-    rules
-  };
+  return parseAclJson(stdout);
 }
 
 export function verifyProtectedFileSync(filePath: string): void {
   const target = resolve(filePath);
   if (process.platform === "win32") {
+    ensureRegularNonSymlinkFile(target);
     const sid = currentUserSidSync();
-    const acl = readEffectiveAclSync(target);
+    const acl = readEffectiveAclSync(target, "file");
     const verified = isWindowsAclPrivateWithReasons(acl, sid);
     if (!verified.ok) {
-      throw new Error(
+      throw new UserError(
         `Config file is not private: effective Windows ACL must be protected, owned by the current user, and allow only that user FullControl (${verified.reasons.join(", ")})`
       );
     }
     return;
   }
   verifyPosixFile(target);
+}
+
+export function readProtectedFileSync(filePath: string): string {
+  const target = resolve(filePath);
+  const initial = ensureRegularNonSymlinkFile(target);
+  const noFollow = (constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = openSync(target, constants.O_RDONLY | noFollow);
+  } catch {
+    throw new UserError("Configuration file could not be opened safely");
+  }
+  try {
+    const opened = fstatSync(fd) as Stats;
+    if (!opened.isFile()) {
+      throw new UserError("Config file is not private: a regular file is required");
+    }
+    if (
+      initial.ino !== 0 &&
+      opened.ino !== 0 &&
+      (initial.ino !== opened.ino || initial.dev !== opened.dev)
+    ) {
+      throw new UserError("Configuration file changed during secure verification");
+    }
+    if (process.platform === "win32") {
+      verifyProtectedFileSync(target);
+    } else {
+      verifyPosixFile(target);
+    }
+    const current = ensureRegularNonSymlinkFile(target);
+    if (
+      opened.ino !== 0 &&
+      current.ino !== 0 &&
+      (current.ino !== opened.ino || current.dev !== opened.dev)
+    ) {
+      throw new UserError("Configuration file changed during secure verification");
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export async function replaceProtectedFile(
@@ -328,7 +458,7 @@ export async function replaceProtectedFile(
     renameSync(tempPath, target);
   } catch (error) {
     removeQuietly(tempPath);
-    throw error;
+    if (error instanceof UserError) throw error;
+    throw new UserError("Config file could not be replaced safely");
   }
 }
-

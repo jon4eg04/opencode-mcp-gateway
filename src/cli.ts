@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import process from "node:process";
 import { initConfig } from "./config/bootstrap.js";
+import { formatUserError, UserError } from "./errors.js";
 import { loadConfig, parseCliOptions, type GatewayConfig } from "./config/gateway.js";
 import { fetchWithTimeout } from "./server/fetch.js";
 import { createRuntime, startHttpServer } from "./server/http.js";
@@ -51,38 +52,34 @@ async function probeBackend(config: GatewayConfig): Promise<string> {
         method: "GET",
         headers: { Accept: "application/json", Authorization: `Basic ${basic}` }
       },
-      15_000
+      15_000,
+      128 * 1024
     );
   } catch (error) {
-    throw new Error(
-      `Backend ${config.opencode.baseUrl} is unavailable: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
+    const detail =
+      error instanceof UserError ? error.message : "backend request failed";
+    throw new UserError(`Backend ${config.opencode.baseUrl} is unavailable: ${detail}`);
   }
   if (!response.ok) {
-    throw new Error(`Backend health check failed: HTTP ${response.status}`);
+    throw new UserError(`Backend health check failed: HTTP ${response.status}`);
   }
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.toLowerCase().includes("application/json")) {
-    throw new Error("Backend health check returned a non-JSON response; expected OpenCode v2 API");
+    throw new UserError("Backend health check returned a non-JSON response; expected OpenCode v2 API");
   }
   const text = await response.text();
-  if (Buffer.byteLength(text, "utf8") > 128 * 1024) {
-    throw new Error("Backend health response is too large");
-  }
   let info: unknown;
   try {
     info = JSON.parse(text);
   } catch {
-    throw new Error("Backend health response is not valid JSON");
+    throw new UserError("Backend health response is not valid JSON");
   }
   const version =
     typeof info === "object" && info !== null && "version" in info
       ? (info as { version?: unknown }).version
       : undefined;
   if (typeof version !== "string" || version.length === 0) {
-    throw new Error("Backend health response is missing OpenCode version");
+    throw new UserError("Backend health response is missing OpenCode version");
   }
   return version;
 }
@@ -116,7 +113,7 @@ async function main(): Promise<void> {
     command === "uninstall-service" ||
     command === "service-status"
   ) {
-    throw new Error(
+    throw new UserError(
       `Unsupported legacy command "${command}". Tunnel and OS service management are not part of the Gateway; configure the network route and service externally.`
     );
   }
@@ -158,10 +155,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  throw new Error(`Unknown command: ${command}`);
+  throw new UserError(`Unknown command: ${command}`);
 }
 
 main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(formatUserError(error));
   process.exitCode = 1;
 });

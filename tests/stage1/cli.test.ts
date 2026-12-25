@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -19,6 +19,7 @@ import {
 } from "./helpers.js";
 
 const itWindows = process.platform === "win32" ? it : it.skip;
+const itPosix = process.platform === "win32" ? it.skip : it;
 
 const tempDirs: string[] = [];
 
@@ -153,6 +154,26 @@ describe("stage 1 CLI lifecycle", () => {
       expect(acl.protected).toBe(true);
       expect(acl.rules).toHaveLength(1);
     }
+  });
+
+  itPosix("init --force refuses to overwrite a symlink config", async () => {
+    const root = await tempDir();
+    const work = join(root, "work");
+    await mkdir(work, { recursive: true });
+    const realPath = join(work, "real-config.json");
+    const linkPath = join(work, "linked-config.json");
+    const green = await runCli(["init", "--config", realPath], { cwd: work });
+    expect(green.code).toBe(0);
+    const before = await readFile(realPath, "utf8");
+    await symlink(realPath, linkPath);
+
+    const forced = await runCli(["init", "--config", linkPath, "--force"], { cwd: work });
+
+    expect(forced.timedOut).toBe(false);
+    expect(forced.code).not.toBe(0);
+    expect((await lstat(linkPath)).isSymbolicLink()).toBe(true);
+    expect(await readFile(realPath, "utf8")).toBe(before);
+    expect(forced.stdout + forced.stderr).toMatch(/symlink|link|private|protect|acl|permission/i);
   });
 
   it("init --force refuses to overwrite an existing unprotected config", async () => {

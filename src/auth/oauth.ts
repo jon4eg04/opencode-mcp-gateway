@@ -1,5 +1,7 @@
-import { createLocalJWKSet, jwtVerify, type JWK } from "jose";
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JWK } from "jose";
 import type { OAuthAuthConfig } from "../config/gateway.js";
+import { UserError } from "../errors.js";
+import { isLoopbackHostname } from "../security/loopback.js";
 import { fetchWithTimeout } from "../server/fetch.js";
 
 export type OAuthVerificationResult =
@@ -27,19 +29,17 @@ const ALLOWED_ALGORITHMS = [
 const JWKS_TIMEOUT_MS = 5_000;
 const JWKS_CACHE_TTL_MS = 5 * 60_000;
 const MAX_JWKS_BYTES = 256 * 1024;
+const FORCED_REFRESH_COOLDOWN_MS = 1_000;
 
 type CachedJwks = {
   keySet: ReturnType<typeof createLocalJWKSet>;
+  keys: JWK[];
   expiresAt: number;
+  lastForcedRefreshAt: number;
 };
 
 const jwksCache = new Map<string, CachedJwks>();
 const discoveryCache = new Map<string, { jwksUri: string; expiresAt: number }>();
-
-function isLoopbackHostname(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "localhost" || host === "::1" || host.startsWith("127.");
-}
 
 function validateJwksUrl(value: string): string {
   let url: URL;
@@ -59,7 +59,8 @@ async function fetchJson(url: string): Promise<unknown> {
   const response = await fetchWithTimeout(
     url,
     { method: "GET", headers: { Accept: "application/json" } },
-    JWKS_TIMEOUT_MS
+    JWKS_TIMEOUT_MS,
+    MAX_JWKS_BYTES
   );
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const contentType = response.headers.get("content-type") ?? "";
@@ -67,47 +68,73 @@ async function fetchJson(url: string): Promise<unknown> {
     throw new Error("Expected JSON response");
   }
   const text = await response.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_JWKS_BYTES) {
-    throw new Error("Response is too large");
-  }
   return JSON.parse(text) as unknown;
 }
 
-async function discoverJwksUri(authorizationServers: string[]): Promise<string> {
-  for (const issuer of authorizationServers) {
-    const cached = discoveryCache.get(issuer);
-    if (cached && cached.expiresAt > Date.now()) return cached.jwksUri;
-    const base = issuer.replace(/\/$/, "");
-    for (const suffix of [
-      "/.well-known/oauth-authorization-server",
-      "/.well-known/openid-configuration"
-    ]) {
-      try {
-        const metadata = await fetchJson(`${base}${suffix}`);
-        if (
-          typeof metadata === "object" &&
-          metadata !== null &&
-          "jwks_uri" in metadata &&
-          typeof (metadata as { jwks_uri?: unknown }).jwks_uri === "string"
-        ) {
-          const jwksUri = validateJwksUrl((metadata as { jwks_uri: string }).jwks_uri);
-          discoveryCache.set(issuer, { jwksUri, expiresAt: Date.now() + JWKS_CACHE_TTL_MS });
-          return jwksUri;
-        }
-      } catch {
-        // try next discovery URL/server; failure is handled by the caller as fail-closed
-      }
-    }
-  }
-  throw new Error("Unable to discover JWKS URI for configured authorization server");
+function metadataUrlForIssuer(issuer: string): string {
+  const url = new URL(issuer);
+  const pathname = url.pathname.replace(/\/+$/, "");
+  url.pathname = `/.well-known/oauth-authorization-server${pathname}`;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
 }
 
-async function getLocalJwks(auth: OAuthAuthConfig): Promise<ReturnType<typeof createLocalJWKSet>> {
+function oidcMetadataUrlForIssuer(issuer: string): string {
+  return `${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`;
+}
+
+async function discoverJwksUri(issuer: string): Promise<string> {
+  const cached = discoveryCache.get(issuer);
+  if (cached && cached.expiresAt > Date.now()) return cached.jwksUri;
+
+  for (const metadataUrl of [
+    metadataUrlForIssuer(issuer),
+    oidcMetadataUrlForIssuer(issuer)
+  ]) {
+    try {
+      const metadata = await fetchJson(metadataUrl);
+      if (typeof metadata !== "object" || metadata === null) continue;
+      const metadataIssuer = (metadata as { issuer?: unknown }).issuer;
+      if (metadataIssuer !== issuer) continue;
+      const rawJwksUri = (metadata as { jwks_uri?: unknown }).jwks_uri;
+      if (typeof rawJwksUri !== "string") continue;
+      const jwksUri = validateJwksUrl(rawJwksUri);
+      discoveryCache.set(issuer, {
+        jwksUri,
+        expiresAt: Date.now() + JWKS_CACHE_TTL_MS
+      });
+      return jwksUri;
+    } catch {
+      // Try the next discovery URL; failure is fail-closed in the caller.
+    }
+  }
+  throw new UserError("Unable to discover JWKS URI for the configured authorization server");
+}
+
+async function getLocalJwks(
+  auth: OAuthAuthConfig,
+  forceRefresh: boolean
+): Promise<{ keySet: ReturnType<typeof createLocalJWKSet>; keys: JWK[]; cacheKey: string }> {
+  const issuer = auth.authorizationServers[0];
+  if (!issuer) throw new Error("OAuth authorization server is not configured");
   const jwksUri = auth.jwksUri
     ? validateJwksUrl(auth.jwksUri)
-    : await discoverJwksUri(auth.authorizationServers);
-  const cached = jwksCache.get(jwksUri);
-  if (cached && cached.expiresAt > Date.now()) return cached.keySet;
+    : await discoverJwksUri(issuer);
+  const cacheKey = `${issuer}\n${jwksUri}`;
+  const cached = jwksCache.get(cacheKey);
+  const now = Date.now();
+  if (!forceRefresh && cached && cached.expiresAt > now) {
+    return { keySet: cached.keySet, keys: cached.keys, cacheKey };
+  }
+  if (
+    forceRefresh &&
+    cached &&
+    cached.expiresAt > now &&
+    now - cached.lastForcedRefreshAt < FORCED_REFRESH_COOLDOWN_MS
+  ) {
+    return { keySet: cached.keySet, keys: cached.keys, cacheKey };
+  }
 
   const body = await fetchJson(jwksUri);
   if (
@@ -118,9 +145,17 @@ async function getLocalJwks(auth: OAuthAuthConfig): Promise<ReturnType<typeof cr
   ) {
     throw new Error("JWKS response is missing keys");
   }
-  const keySet = createLocalJWKSet(body as { keys: JWK[] });
-  jwksCache.set(jwksUri, { keySet, expiresAt: Date.now() + JWKS_CACHE_TTL_MS });
-  return keySet;
+  const keys = (body as { keys: JWK[] }).keys;
+  const keySet = createLocalJWKSet({ keys });
+  const keysChanged = !cached || JSON.stringify(cached.keys) !== JSON.stringify(keys);
+  jwksCache.set(cacheKey, {
+    keySet,
+    keys,
+    expiresAt: now + JWKS_CACHE_TTL_MS,
+    lastForcedRefreshAt:
+      forceRefresh && keysChanged ? now : (cached?.lastForcedRefreshAt ?? 0)
+  });
+  return { keySet, keys, cacheKey };
 }
 
 function tokenScopes(payload: Record<string, unknown>): string[] {
@@ -136,19 +171,51 @@ export async function verifyOAuthAccessToken(
   auth: OAuthAuthConfig,
   token: string
 ): Promise<OAuthVerificationResult> {
-  if (!auth.allowedSubjects || auth.allowedSubjects.length === 0) {
+  const issuer = auth.authorizationServers[0];
+  if (!issuer || auth.allowedSubjects.length === 0) {
     return { ok: false, status: 401, error: "invalid_token" };
   }
+
+  let headerKid: string | undefined;
   try {
-    const keySet = await getLocalJwks(auth);
-    const { payload } = await jwtVerify(token, keySet, {
+    const header = decodeProtectedHeader(token);
+    if (typeof header.kid === "string") headerKid = header.kid;
+  } catch {
+    return { ok: false, status: 401, error: "invalid_token" };
+  }
+
+  try {
+    let jwks = await getLocalJwks(auth, false).catch(() => null);
+    if (!jwks) return { ok: false, status: 401, error: "invalid_token" };
+    if (headerKid && !jwks.keys.some((key) => key.kid === headerKid)) {
+      const refreshed = await getLocalJwks(auth, true).catch(() => null);
+      if (refreshed) jwks = refreshed;
+    }
+
+    const verifyOptions = {
       algorithms: ALLOWED_ALGORITHMS,
       audience: auth.audience,
+      issuer,
       clockTolerance: 5
-    });
-    const issuer = typeof payload.iss === "string" ? payload.iss : undefined;
+    };
+    let payload;
+    try {
+      ({ payload } = await jwtVerify(token, jwks.keySet, verifyOptions));
+    } catch {
+      const refreshed = await getLocalJwks(auth, true).catch(() => null);
+      if (!refreshed || refreshed.keySet === jwks.keySet) {
+        return { ok: false, status: 401, error: "invalid_token" };
+      }
+      try {
+        ({ payload } = await jwtVerify(token, refreshed.keySet, verifyOptions));
+      } catch {
+        return { ok: false, status: 401, error: "invalid_token" };
+      }
+    }
+
+    const tokenIssuer = typeof payload.iss === "string" ? payload.iss : undefined;
     const subject = typeof payload.sub === "string" ? payload.sub : undefined;
-    if (!issuer || !subject || typeof payload.exp !== "number") {
+    if (!tokenIssuer || tokenIssuer !== issuer || !subject || typeof payload.exp !== "number") {
       return { ok: false, status: 401, error: "invalid_token" };
     }
     if (
@@ -157,15 +224,13 @@ export async function verifyOAuthAccessToken(
     ) {
       return { ok: false, status: 401, error: "invalid_token" };
     }
-    if (!auth.authorizationServers.includes(issuer)) {
-      return { ok: false, status: 401, error: "invalid_token" };
-    }
     const identityAllowed = auth.allowedSubjects.some(
-      (entry) => entry.issuer === issuer && entry.subject === subject
+      (entry) => entry.issuer === tokenIssuer && entry.subject === subject
     );
     if (!identityAllowed) {
       return { ok: false, status: 401, error: "invalid_token" };
     }
+
     const presentScopes = new Set(tokenScopes(payload as Record<string, unknown>));
     const missingScope = auth.requiredScopes.find((scope) => !presentScopes.has(scope));
     if (missingScope) {
