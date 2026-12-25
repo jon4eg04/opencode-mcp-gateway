@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -7,14 +7,18 @@ import {
   PROJECT_ID,
   PROJECT_NAME,
   VALID_TOKEN,
+  currentWindowsUserSid,
   freePort,
   makeProjectDir,
   makeTempDir,
+  readWindowsAcl,
   runCli,
   startMockOpencode,
   validConfigObject,
   writeJson
 } from "./helpers.js";
+
+const itWindows = process.platform === "win32" ? it : it.skip;
 
 const tempDirs: string[] = [];
 
@@ -62,6 +66,46 @@ describe("stage 1 CLI lifecycle", () => {
       expect((await stat(configPath)).mode & 0o077).toBe(0);
     }
   });
+
+  itWindows(
+    "init writes the token only after applying a verified effective Windows ACL",
+    async () => {
+      const root = await tempDir();
+      const work = join(root, "work");
+      await mkdir(work, { recursive: true });
+      const configPath = join(work, "gateway.config.json");
+
+      const result = await runCli(["init", "--config", configPath], { cwd: work });
+
+      expect(result.timedOut).toBe(false);
+      expect(result.code).toBe(0);
+      expect(existsSync(configPath)).toBe(true);
+      if (!existsSync(configPath)) return;
+
+      const parsed = JSON.parse(await readFile(configPath, "utf8")) as {
+        auth?: { token?: string };
+      };
+      expect(parsed.auth?.token).toMatch(/^[0-9a-f]{64}$/);
+
+      const acl = await readWindowsAcl(configPath);
+      const currentSid = await currentWindowsUserSid();
+      expect(acl.protected).toBe(true);
+      expect(acl.ownerSid).toBe(currentSid);
+      expect(acl.rules).toEqual([
+        {
+          type: "Allow",
+          sid: currentSid,
+          rights: expect.stringContaining("FullControl"),
+          inherited: false
+        }
+      ]);
+
+      const entries = await readdir(work, { withFileTypes: true });
+      expect(entries.filter((entry) => entry.isFile()).map((entry) => entry.name)).toEqual([
+        "gateway.config.json"
+      ]);
+    }
+  );
 
   it("init refuses to overwrite an existing config without explicit confirmation", async () => {
     const root = await tempDir();

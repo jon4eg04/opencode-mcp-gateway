@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { loadConfig } from "../../src/config/env.js";
 import {
   BACKEND_PASSWORD,
+  OTHER_TOKEN,
   PROJECT_ID,
   PROJECT_NAME,
   VALID_TOKEN,
@@ -16,7 +17,14 @@ import {
 
 type ExpectedRuntimeConfig = {
   server?: { host: string; port: number; allowedHosts: string[] };
-  auth?: { token?: string };
+  auth?: {
+    mode?: "bearer" | "oauth2";
+    token?: string;
+    resource?: string;
+    authorizationServers?: string[];
+    audience?: string;
+    requiredScopes?: string[];
+  };
   projects?: FixtureProject[];
   opencode?: { baseUrl: string; username: string; password: string };
   instructions?: { text: string; source: "default" | "override" };
@@ -97,6 +105,77 @@ describe("stage 1 configuration", () => {
     const invalidPath = join(root, "invalid.json");
     await writeFile(invalidPath, "{not-json", "utf8");
     expect(() => loadConfig(["--config", invalidPath])).toThrow();
+  });
+
+  it("lets OPENCODE_GATEWAY_TOKEN override auth.token from the JSON config", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "gateway.config.json");
+    await writeJson(configPath, validConfigObject({ projectDir, token: VALID_TOKEN }));
+
+    vi.stubEnv("OPENCODE_GATEWAY_TOKEN", OTHER_TOKEN);
+    const config = actualConfig(loadConfig(["--config", configPath]));
+    expect(config.auth?.mode).toBe("bearer");
+    expect(config.auth?.token).toBe(OTHER_TOKEN);
+  });
+
+  it("accepts OAuth 2.1 Resource Server mode without a static bearer token", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const configPath = join(root, "oauth.config.json");
+    await writeJson(configPath, {
+      ...validConfigObject({ projectDir, token: null }),
+      auth: {
+        mode: "oauth2",
+        resource: "http://127.0.0.1:8787/mcp",
+        authorizationServers: ["https://auth.example"],
+        audience: "http://127.0.0.1:8787/mcp",
+        requiredScopes: ["gateway.use"]
+      }
+    });
+
+    const config = actualConfig(loadConfig(["--config", configPath]));
+    expect(config.auth).toMatchObject({
+      mode: "oauth2",
+      resource: "http://127.0.0.1:8787/mcp",
+      authorizationServers: ["https://auth.example"],
+      audience: "http://127.0.0.1:8787/mcp",
+      requiredScopes: ["gateway.use"]
+    });
+    expect(config.auth?.token).toBeUndefined();
+  });
+
+  it("rejects incomplete OAuth mode config and insecure non-loopback resource identifiers", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root);
+    const base = validConfigObject({ projectDir, token: null });
+
+    const missingServersPath = join(root, "oauth-missing-servers.json");
+    await writeJson(missingServersPath, {
+      ...base,
+      auth: { mode: "oauth2", resource: "https://gateway.example/mcp" }
+    });
+    expect(() => loadConfig(["--config", missingServersPath])).toThrow(
+      /oauth|authorization|server/i
+    );
+
+    const missingResourcePath = join(root, "oauth-missing-resource.json");
+    await writeJson(missingResourcePath, {
+      ...base,
+      auth: { mode: "oauth2", authorizationServers: ["https://auth.example"] }
+    });
+    expect(() => loadConfig(["--config", missingResourcePath])).toThrow(/oauth|resource/i);
+
+    const insecureResourcePath = join(root, "oauth-insecure-resource.json");
+    await writeJson(insecureResourcePath, {
+      ...base,
+      auth: {
+        mode: "oauth2",
+        resource: "http://gateway.example/mcp",
+        authorizationServers: ["https://auth.example"]
+      }
+    });
+    expect(() => loadConfig(["--config", insecureResourcePath])).toThrow(/https|resource|oauth/i);
   });
 
   it("rejects a config with no projects", async () => {

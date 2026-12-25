@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import type { Server as HttpServer } from "node:http";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -7,6 +7,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { OpencodeProcessManager } from "../../src/opencode/process.js";
@@ -19,6 +20,7 @@ export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 export const tsxCli = createRequire(import.meta.url).resolve("tsx/cli");
 export const cliEntry = join(repoRoot, "src", "cli.ts");
 export const VALID_TOKEN = "0123456789abcdef".repeat(4);
+export const OTHER_TOKEN = "fedcba9876543210".repeat(4);
 export const BACKEND_PASSWORD = "fixture-backend-password";
 export const PROJECT_ID = "fixture-project";
 export const PROJECT_NAME = "Fixture Project";
@@ -234,7 +236,14 @@ export type TestGatewayConfig = {
     username: string;
     password: string;
   };
-  auth: { token?: string };
+  auth: {
+    mode?: "bearer" | "oauth2";
+    token?: string;
+    resource?: string;
+    authorizationServers?: string[];
+    audience?: string;
+    requiredScopes?: string[];
+  };
   projects: FixtureProject[];
   instructions: {
     source: "default" | "override";
@@ -398,4 +407,51 @@ export async function connectMcp(
       await client.close().catch(() => undefined);
     }
   };
+}
+
+const execFileAsync = promisify(execFile);
+
+export async function currentWindowsUserSid(): Promise<string> {
+  const script = "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { timeout: 10_000 }
+  );
+  return stdout.trim();
+}
+
+export type WindowsAclRule = {
+  type: string;
+  sid: string;
+  rights: string;
+  inherited: boolean;
+};
+
+export type WindowsAcl = {
+  protected: boolean;
+  ownerSid: string;
+  rules: WindowsAclRule[];
+};
+
+export async function readWindowsAcl(path: string): Promise<WindowsAcl> {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$a = Get-Acl -LiteralPath $env:ACL_PROBE_PATH",
+    "$rules = @($a.Access | ForEach-Object { [pscustomobject]@{ type = $_.AccessControlType.ToString(); sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; rights = $_.FileSystemRights.ToString(); inherited = $_.IsInherited } })",
+    "[pscustomobject]@{ protected = $a.AreAccessRulesProtected; ownerSid = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; rules = $rules } | ConvertTo-Json -Compress -Depth 5"
+  ].join("; ");
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      env: { ...process.env, ACL_PROBE_PATH: path },
+      timeout: 10_000
+    }
+  );
+  const parsed = JSON.parse(stdout.trim()) as Omit<WindowsAcl, "rules"> & {
+    rules: WindowsAclRule | WindowsAclRule[] | null;
+  };
+  const rules = parsed.rules === null ? [] : Array.isArray(parsed.rules) ? parsed.rules : [parsed.rules];
+  return { protected: parsed.protected, ownerSid: parsed.ownerSid, rules };
 }

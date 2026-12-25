@@ -149,6 +149,89 @@ describe("stage 1 MCP transport and auth", () => {
     }
   });
 
+  it("publishes OAuth protected-resource metadata, challenges unauthenticated clients and never acts as an authorization server", async () => {
+    const base = await makeBase();
+    const resource = `http://127.0.0.1:${base.port}/mcp`;
+    const config = await makeTestGatewayConfig({
+      port: base.port,
+      projectDir: base.projectDir,
+      stateDir: base.stateDir,
+      backendUrl: base.mock.url,
+      token: null
+    });
+    config.auth = {
+      mode: "oauth2",
+      resource,
+      authorizationServers: ["https://auth.example"],
+      audience: resource,
+      requiredScopes: ["gateway.use"]
+    };
+    const server = await startTestServer(config);
+    try {
+      const metadata = await rawHttpRequest(server.port, {
+        path: "/.well-known/oauth-protected-resource"
+      });
+      expect(metadata.status).toBe(200);
+      expect(JSON.parse(metadata.body)).toMatchObject({
+        resource,
+        authorization_servers: ["https://auth.example"],
+        bearer_methods_supported: ["header"],
+        scopes_supported: ["gateway.use"]
+      });
+
+      const authorizationServerMetadata = await rawHttpRequest(server.port, {
+        path: "/.well-known/oauth-authorization-server"
+      });
+      expect(authorizationServerMetadata.status).toBe(404);
+
+      const noToken = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(noToken.status).toBe(401);
+      const challenge = String(noToken.headers["www-authenticate"] ?? "");
+      expect(challenge).toMatch(/^Bearer/i);
+      expect(challenge).toContain("resource_metadata=");
+
+      const malformed = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: "Bearer not-a-jwt",
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(malformed.status).toBe(401);
+
+      const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+      const payload = Buffer.from(JSON.stringify({ sub: "fixture", aud: resource })).toString(
+        "base64url"
+      );
+      const unsignedToken = `${header}.${payload}.`;
+      const unsigned = await rawHttpRequest(server.port, {
+        method: "POST",
+        path: "/mcp",
+        headers: {
+          authorization: `Bearer ${unsignedToken}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream"
+        },
+        body: initializeBody()
+      });
+      expect(unsigned.status).toBe(401);
+    } finally {
+      await server.close();
+      await base.mock.close();
+    }
+  });
+
   it("serves only minimal unauthenticated liveness on /health", async () => {
     const base = await makeBase();
     const server = await startWith(base);
