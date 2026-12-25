@@ -66,6 +66,11 @@ function defaultWindowsAclOps(): WindowsAclOps {
         [filePath, "/inheritance:r", "/grant:r", `*${sid}:F`],
         { timeout: 10_000, windowsHide: true }
       );
+      await execFileAsync(
+        "icacls.exe",
+        [filePath, "/setowner", `*${sid}`],
+        { timeout: 10_000, windowsHide: true }
+      );
     },
     readEffectiveAcl: async (filePath) => {
       const script = [
