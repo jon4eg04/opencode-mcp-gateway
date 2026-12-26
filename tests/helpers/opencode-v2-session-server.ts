@@ -79,6 +79,8 @@ type MessageCursorState = {
 type Behavior = {
   failBeforeCreateStatus?: number;
   commitThenFailStatus?: number;
+  ignoreCreateModel?: boolean;
+  ignoreCreateAgent?: boolean;
   injectForeignSessionOnList?: boolean;
   failListStatus?: number;
   returnHtmlOnList?: boolean;
@@ -499,8 +501,11 @@ export async function startSessionBackend(
                 }>
               }
             : {}),
-          ...(typeof payload.agent === "string" ? { agent: payload.agent } : {}),
-          ...(payload.model &&
+          ...(typeof payload.agent === "string" && !behavior.ignoreCreateAgent
+            ? { agent: payload.agent }
+            : {}),
+          ...(!behavior.ignoreCreateModel &&
+          payload.model &&
           typeof payload.model === "object" &&
           typeof (payload.model as { providerID?: unknown }).providerID === "string" &&
           typeof (payload.model as { id?: unknown }).id === "string"

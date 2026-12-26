@@ -214,14 +214,20 @@ describe("stage 4 review fixes", () => {
       }),
       "SCOPE"
     );
-    expectToolError(
+    expect(interruptRequests(fixture)).toHaveLength(before);
+
+    fixture.backend.activeSessions.add("ses_allowed_incompatible");
+    const allowedIncompatiblePolicy = expectSuccess(
       await callTool(fixture.connection, "opencode_abort", {
         projectId: "project-a",
         sessionId: "ses_allowed_incompatible"
-      }),
-      "SCOPE"
+      })
     );
-    expect(interruptRequests(fixture)).toHaveLength(before);
+    expect(allowedIncompatiblePolicy.structuredContent).toMatchObject({
+      interrupted: true,
+      outcome: "interrupted"
+    });
+    expect(interruptRequests(fixture)).toHaveLength(before + 1);
 
     fixture.backend.activeSessions.add("ses_allowed_existing");
     const allowed = expectSuccess(
@@ -234,7 +240,7 @@ describe("stage 4 review fixes", () => {
       interrupted: true,
       outcome: "interrupted"
     });
-    expect(interruptRequests(fixture)).toHaveLength(before + 1);
+    expect(interruptRequests(fixture)).toHaveLength(before + 2);
 
     const managedSession = await createManagedSession(fixture, "req-managed-abort");
     fixture.backend.activeSessions.add(managedSession);

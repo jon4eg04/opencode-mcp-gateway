@@ -652,8 +652,6 @@ export class SessionAccessor {
 
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
-      if (agent !== undefined) await this.resolveAvailableAgent(project, agent, operation);
-      if (model !== undefined) await this.resolveAvailableModel(project, model, operation);
       const nativeId = nativeSessionId(project.id, input.requestId);
       const fingerprint = createSessionFingerprint(project.id, title, agent, model);
       const expected: ExpectedCreateSession = {
@@ -664,6 +662,18 @@ export class SessionAccessor {
         policy,
         fingerprint
       };
+      const existing = await this.lookupExistingCreateSession(nativeId, operation);
+      if (existing) {
+        const session = await this.validateExistingCreateSession(
+          project,
+          existing,
+          expected,
+          operation
+        );
+        return { projectId: project.id, requestId: input.requestId, session };
+      }
+      if (agent !== undefined) await this.resolveAvailableAgent(project, agent, operation);
+      if (model !== undefined) await this.resolveAvailableModel(project, model, operation);
       let created: OpencodeSession;
       try {
         created = await this.backend(operation, (deadlineAt) =>
@@ -704,7 +714,6 @@ export class SessionAccessor {
       throw mapClientError(error);
     }
   }
-
   async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
     try {
       const project = this.verifiedProject(input.projectId);
@@ -1158,7 +1167,7 @@ export class SessionAccessor {
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
       const rawSession = await this.getRawGuardedSession(project, input.sessionId, operation);
-      this.assertControlledSession(project, rawSession);
+      this.assertControlledSession(project, rawSession, { requirePolicy: false });
       const interrupted = await this.backend(operation, (deadlineAt) =>
         this.client.interruptSession(input.sessionId, { resume: false }, { deadlineAt })
       );
@@ -1442,6 +1451,20 @@ export class SessionAccessor {
     }
   }
 
+  private async lookupExistingCreateSession(
+    nativeId: string,
+    operation: OperationContext
+  ): Promise<OpencodeSession | null> {
+    try {
+      return await this.backend(operation, (deadlineAt) =>
+        this.client.getSession(nativeId, { deadlineAt })
+      );
+    } catch (error) {
+      if (error instanceof ToolError && error.code === "NOT_FOUND") return null;
+      throw error;
+    }
+  }
+
   private async reconcileCreate(
     project: ProjectConfig,
     expected: ExpectedCreateSession,
@@ -1456,15 +1479,13 @@ export class SessionAccessor {
       if (error instanceof ToolError && error.code === "NOT_FOUND") return null;
       return null;
     }
-    return await this.validateCreateResult(project, existing, expected, operation);
+    return await this.validateExistingCreateSession(project, existing, expected, operation);
   }
 
-  private async validateCreateResult(
-    project: ProjectConfig,
+  private assertCreateEnvelope(
     session: OpencodeSession,
-    expected: ExpectedCreateSession,
-    operation: OperationContext
-  ): Promise<PublicSession> {
+    expected: ExpectedCreateSession
+  ): string | null {
     if (session.id !== expected.nativeId) {
       throw new ToolError(
         "PROTOCOL",
@@ -1494,6 +1515,23 @@ export class SessionAccessor {
         false
       );
     }
+    if (!permissionPoliciesEqual(session.permissions, expected.policy)) {
+      throw new ToolError(
+        "PROTOCOL",
+        "OpenCode backend did not apply the required session permission policy",
+        false
+      );
+    }
+    return storedFingerprint;
+  }
+
+  private async validateCreateResult(
+    project: ProjectConfig,
+    session: OpencodeSession,
+    expected: ExpectedCreateSession,
+    operation: OperationContext
+  ): Promise<PublicSession> {
+    const storedFingerprint = this.assertCreateEnvelope(session, expected);
     if (storedFingerprint === null) {
       if (
         (expected.agent !== undefined && session.agent !== expected.agent) ||
@@ -1505,13 +1543,6 @@ export class SessionAccessor {
           false
         );
       }
-    }
-    if (!permissionPoliciesEqual(session.permissions, expected.policy)) {
-      throw new ToolError(
-        "PROTOCOL",
-        "OpenCode backend did not apply the required session permission policy",
-        false
-      );
     }
     if (expected.agent !== undefined && session.agent !== expected.agent) {
       throw new ToolError(
@@ -1526,6 +1557,28 @@ export class SessionAccessor {
         "OpenCode backend did not apply the requested session model",
         false
       );
+    }
+    return await this.guardedSession(project, session, operation);
+  }
+
+  private async validateExistingCreateSession(
+    project: ProjectConfig,
+    session: OpencodeSession,
+    expected: ExpectedCreateSession,
+    operation: OperationContext
+  ): Promise<PublicSession> {
+    const storedFingerprint = this.assertCreateEnvelope(session, expected);
+    if (storedFingerprint === null) {
+      if (
+        (expected.agent !== undefined && session.agent !== expected.agent) ||
+        (expected.model !== undefined && !modelRefMatches(session.model, expected.model))
+      ) {
+        throw new ToolError(
+          "VALIDATION",
+          "requestId was already used with an incompatible payload",
+          false
+        );
+      }
     }
     return await this.guardedSession(project, session, operation);
   }
@@ -1631,8 +1684,15 @@ export class SessionAccessor {
     throw new ToolError("SCOPE", "Session history provenance cannot be verified", false);
   }
 
-  private assertControlledSession(project: ProjectConfig, session: OpencodeSession): void {
-    if (!permissionPoliciesEqual(session.permissions, effectivePermissionPolicy(project))) {
+  private assertControlledSession(
+    project: ProjectConfig,
+    session: OpencodeSession,
+    options: { requirePolicy?: boolean } = {}
+  ): void {
+    if (
+      options.requirePolicy !== false &&
+      !permissionPoliciesEqual(session.permissions, effectivePermissionPolicy(project))
+    ) {
       throw new ToolError(
         "SCOPE",
         "Session permission policy is not compatible with Gateway control operations",

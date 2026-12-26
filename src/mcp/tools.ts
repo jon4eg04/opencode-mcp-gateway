@@ -60,7 +60,7 @@ const modelRefInputSchema = z.object({
 });
 
 const LIMITATIONS = [
-  "Send, abort, and model/agent switching require a Gateway-managed session or explicit projects[].allowedSessionIds, plus a session permission policy that exactly matches the project's configured rules (deny-all plus optional specific operator rules).",
+  "Send, abort, and model/agent switching require a Gateway-managed session or explicit projects[].allowedSessionIds; send, model and agent mutations additionally require a session permission policy matching the project's configured rules (deny-all plus optional specific operator rules). Abort remains available for an authorized own session after an operator policy change.",
   "Session model/agent switching requires an idle controlled session, applies only to that session, shares the per-session write guard, and never changes global settings or Desktop sessions.",
   "Interrupt affects only execution owned by the configured OpenCode server process; Desktop or another process is not affected.",
   "Pending permission/form listing is read-only, scoped and safe-field-only; approval/reply/always/remember tools are not exposed and approvals remain in the OpenCode UI.",
@@ -248,7 +248,7 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
     {
       title: "Interrupt scoped OpenCode execution",
       description:
-        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false, using the same managed or explicit allowedSessionIds authorization and configured session permission policy match as writes. This control operation is not blocked by the per-session write lock/guard; work in another process, including Desktop, is explicitly not affected. Permission/form approvals are not exposed.",
+        "Request interruption of execution owned by this OpenCode server process for a scoped native session, always with resume=false. Requires the same managed-session or explicit projects[].allowedSessionIds authorization/scope as writes, but remains available for stopping an authorized session after an operator permission-policy change; it does not allow interrupting foreign read-only sessions. This control operation is not blocked by the per-session write lock/guard; work in another process, including Desktop, is explicitly not affected. Permission/form approvals are not exposed.",
       inputSchema: {
         projectId: z.string().describe("Configured Gateway project ID"),
         sessionId: z.string().describe("Native OpenCode session ID (ses...)")
