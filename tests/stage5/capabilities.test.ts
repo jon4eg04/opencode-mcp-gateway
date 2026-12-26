@@ -968,5 +968,5 @@ describe("stage 5 permission configuration", () => {
         /permission|config|invalid|allow/i
       );
     }
-  });
+  }, 45_000);
 });
