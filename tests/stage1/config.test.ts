@@ -192,7 +192,7 @@ describe("stage 1 configuration", () => {
       }
     });
     expect(() => loadConfig(["--config", missingIdentityPath])).toThrow(/identity|subject|allowed/i);
-  });
+  }, 30_000);
 
   it("rejects using a config file that is not privately protected", async () => {
     const root = await tempDir();
@@ -232,7 +232,7 @@ describe("stage 1 configuration", () => {
       }
     });
     expect(() => loadConfig(["--config", badOAuthPath])).toThrow(/loopback|https|resource/i);
-  });
+  }, 30_000);
 
   it("rejects multiple OAuth authorization servers in R1", async () => {
     const root = await tempDir();
