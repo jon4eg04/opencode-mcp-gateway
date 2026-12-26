@@ -1,222 +1,229 @@
-# opencode-chatgpt-bridge
+# opencode-mcp-gateway
 
-A standalone local MCP bridge that lets ChatGPT control `opencode` sessions running on your own computer.
+A local MCP Gateway that exposes explicitly configured local OpenCode v2 sessions over the MCP Streamable HTTP endpoint. It is intentionally narrow: it does not launch OpenCode processes, manage tunnels, elevated services, or arbitrary shell access.
 
 ```text
-ChatGPT / ChatGPT Mobile
-  -> HTTPS tunnel
-  -> opencode-chatgpt-bridge /mcp
-  -> local opencode serve
-  -> local repository
+ChatGPT / MCP client
+  -> HTTPS endpoint (operator-managed reverse proxy or SSH tunnel)
+  -> Gateway /mcp (127.0.0.1)
+  -> one existing loopback OpenCode v2 server
+  -> explicitly configured local project directories
 ```
 
-This project is intentionally separate from LocalAnt. It is focused only on the ChatGPT <-> opencode bridge use case.
+The Gateway is a **resource server**, not an authorization server. It supports MCP OAuth 2.1 resource-server validation against an external authorization server (such as Auth0) and a single-operator Bearer mode.
+
+## Requirements
+
+- Node.js 20+ and pnpm.
+- A running OpenCode v2 server compatible with the pinned contract (OpenCode 2.6.7 fixtures are used by the tests).
+- An explicitly configured loopback OpenCode base URL and Basic Auth password.
+- For external access, an operator-managed HTTPS reverse proxy or tunnel. The Gateway itself binds loopback and does not create tunnels or system services.
+- Supported platforms: Windows (primary development/acceptance) and Ubuntu/Linux. macOS and other distributions are out of scope.
 
 ## Quick start
 
 ```bash
-git clone https://github.com/yuga-hashimoto/opencode-chatgpt-bridge.git
-cd opencode-chatgpt-bridge
 pnpm install
 pnpm run build
-pnpm run init -- --allowed-roots /Volumes/MOVESPEED/Documents/GitHub
-pnpm start
+
+# 1. Create a protected JSON configuration (random bearer token, placeholders).
+pnpm run init -- --config "$HOME/.config/opencode-mcp-gateway/gateway.config.json"
+
+# 2. Edit the protected JSON config: backend URL, projects, permission policy,
+#    readDenyPatterns and either bearer or OAuth auth. See the example below.
+
+# 3. Provide the backend Basic Auth password and probe the backend/config.
+export OPENCODE_SERVER_PASSWORD='<backend-basic-auth-password>'
+pnpm run doctor -- --config "$HOME/.config/opencode-mcp-gateway/gateway.config.json"
+
+# 4. Start the Gateway (manual foreground process).
+pnpm start -- --config "$HOME/.config/opencode-mcp-gateway/gateway.config.json"
 ```
 
-`init` creates a ready-to-use `.env` with a random bridge token, your allowed repo roots, automatic port fallback, and Tailscale Funnel enabled by default.
+On Windows PowerShell, use the same commands with PowerShell syntax:
 
-When the bridge starts, it prints a setup guide with:
-
-- local health URL
-- local MCP URL
-- automatic fallback port when the preferred port is already in use
-- public HTTPS MCP URL when tunnel is enabled; Tailscale background service defaults to port 10000 to avoid LocalAnt using 443 and other active Funnel listeners
-- ChatGPT settings link
-- connector name, description, and URL to paste
-- header auth and URL-token fallback
-- opencode CLI status and setup notes
-- first ChatGPT prompt to try
-
-## Requirements
-
-- Node.js 20+
-- pnpm 10+
-- `opencode` installed and authenticated locally
-- `cloudflared` for the default tunnel flow, or your own HTTPS tunnel
-
-Check opencode:
-
-```bash
-opencode --version
-opencode
+```powershell
+pnpm run init -- --config "$env:USERPROFILE\.config\opencode-mcp-gateway\gateway.config.json"
+$env:OPENCODE_SERVER_PASSWORD = '<backend-basic-auth-password>'
+pnpm run doctor -- --config "$env:USERPROFILE\.config\opencode-mcp-gateway\gateway.config.json"
+pnpm start -- --config "$env:USERPROFILE\.config\opencode-mcp-gateway\gateway.config.json"
 ```
 
-Run `opencode` once inside a repo and make sure your model provider is configured before expecting ChatGPT to drive it. The bridge starts `opencode serve` for each repo and talks to it over HTTP. After creating a bridge session, call `opencode_capabilities` from ChatGPT to inspect connected providers, available auth methods, and default model configuration.
+`init` creates a protected configuration file using user-restricted ACLs on Windows and `0600` on POSIX. It never enables a tunnel, exposes a working project implicitly, or requires elevation. Do not put secrets in Git.
 
-## Commands
+## Configuration
 
-```bash
-opencode-chatgpt-bridge init --allowed-roots /path/to/repos
-opencode-chatgpt-bridge start
-opencode-chatgpt-bridge doctor
+A neutral JSON example is in [`gateway.config.example.json`](gateway.config.example.json). The top-level schema is strict:
+
+```json
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "allowedHosts": ["127.0.0.1", "localhost"]
+  },
+  "opencode": {
+    "baseUrl": "http://127.0.0.1:4096"
+  },
+  "auth": {
+    "mode": "bearer",
+    "token": "REPLACE_WITH_RANDOM_TOKEN_OF_AT_LEAST_32_BYTES"
+  },
+  "projects": [
+    {
+      "id": "my-project",
+      "name": "My Project",
+      "directory": "REPLACE_WITH_ABSOLUTE_PROJECT_PATH",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "ask" },
+        { "action": "bash", "resource": "*", "effect": "ask" }
+      ],
+      "readDenyPatterns": ["secrets/**"]
+    }
+  ]
+}
 ```
 
-From source, use pnpm:
+- `server.host` must remain loopback in the normal deployment; `allowedHosts` is the Host-header allowlist. Listener options can also be overridden by CLI flags `--host`, `--port`, `--allowed-host`, `--instructions-file`, `--opencode-url`.
+- `opencode.baseUrl` is an explicit loopback `http://` URL without credentials or path. The Gateway uses one existing OpenCode v2 process for all projects. It does not spawn or stop OpenCode.
+- `projects[].directory` is an explicit canonical project directory. Every operation checks the session/project location and canonical project path. `readDenyPatterns` extends the built-in sensitive-path policy; `permissions` adds operator rules after the mandatory `deny */*` baseline.
+- Permission rules are `action`, `resource`, `effect` (`allow`, `deny`, `ask`). Wildcard `allow` on action `*` is rejected. Native permission prompts are enforced by OpenCode; Gateway only lists pending items read-only. It never approves, rejects, remembers, or replies to permission/form requests.
+- `allowedSessionIds` is an explicit opt-in for existing native sessions that are not Gateway-managed; it is required for send/interrupt/model/agent writes and still requires matching permission policy.
 
-```bash
-pnpm run init -- --allowed-roots /path/to/repos
-pnpm start
-pnpm run doctor
+### Environment variables
+
+The active environment names are documented in [`.env.example`](.env.example):
+
+- Required at startup/doctor: `OPENCODE_SERVER_PASSWORD` (Basic Auth password for the external OpenCode backend).
+- Optional: `OPENCODE_SERVER_USERNAME` (default `opencode`), `OPENCODE_GATEWAY_CONFIG`, `OPENCODE_GATEWAY_HOST`, `OPENCODE_GATEWAY_PORT`, `OPENCODE_GATEWAY_ALLOWED_HOSTS`, `OPENCODE_GATEWAY_INSTRUCTIONS_FILE`, `OPENCODE_BASE_URL`, and `OPENCODE_GATEWAY_TOKEN` (bearer mode alternative to `auth.token`).
+- Legacy v1 variables (`OPENCODE_BRIDGE_*`, `OPENCODE_BIN`, `TAILSCALE_BIN`, `CLOUDFLARED_BIN`) are rejected with a migration error.
+
+## Authentication
+
+### OAuth 2.1 Resource Server (recommended for external ChatGPT)
+
+Replace the `auth` section with an Auth0/other OIDC authorization-server configuration:
+
+```json
+{
+  "auth": {
+    "mode": "oauth2",
+    "resource": "https://mcp.example.com/mcp",
+    "authorizationServers": ["https://tenant.example.auth0.com/"],
+    "audience": "https://mcp.example.com/mcp",
+    "requiredScopes": ["gateway.use"],
+    "allowedSubjects": [
+      {
+        "issuer": "https://tenant.example.auth0.com/",
+        "subject": "auth0|REPLACE_WITH_ALLOWED_OWNER_SUBJECT"
+      }
+    ],
+    "jwksUri": "https://tenant.example.auth0.com/.well-known/jwks.json"
+  }
+}
 ```
 
-## Background mode on macOS
+Rules enforced by the Gateway:
 
-You do not need to keep a terminal open. Install the bridge as a user LaunchAgent:
+- `authorizationServers` must contain exactly one issuer; `allowedSubjects[].issuer` must string-match it, including any trailing slash.
+- `resource` is the public MCP URL and must match the token audience (or use explicit `audience`). `requiredScopes` must all be present in the token `scope`/`scp` claim.
+- `allowedSubjects` is mandatory: a valid token for another subject is rejected. Do not broaden it to an arbitrary wildcard.
+- `jwksUri` is optional; if omitted, the Gateway discovers JWKS from RFC 8414/OIDC metadata of the configured issuer, validating that the metadata issuer matches exactly. Supplying the metadata-verified `jwksUri` is also supported.
+- The Gateway verifies JWT signature against JWKS (`RS256`/`PS*`/`ES*`/`EdDSA`), issuer, audience, expiry/iat, subject and required scopes using `jose`. Client Secret and authorization-code/PKCE exchange happen in the MCP client and authorization server; the Gateway needs no client secret. Verify PKCE S256 in the authorization server's metadata (Auth0 advertises `code_challenge_methods_supported: ["S256", "plain"]`; the client must use `S256`).
+- In OAuth mode the Gateway exposes only public protected-resource metadata:
+  - `GET /.well-known/oauth-protected-resource`
+  - `GET /.well-known/oauth-protected-resource/mcp`
+  with `resource`, `authorization_servers`, `bearer_methods_supported: ["header"]` and `scopes_supported` when configured.
+- Unauthenticated or invalid-token MCP requests return `401` with `WWW-Authenticate: Bearer resource_metadata="<resource origin>/.well-known/oauth-protected-resource"`; missing scope returns `403 insufficient_scope`. Tokens are accepted only in the `Authorization: Bearer` header. URL query/path tokens are rejected.
 
-```bash
-pnpm run build
-pnpm run install-service
-pnpm run service-status
+When routing through Apache or another reverse proxy, proxy `/mcp` **and** the protected-resource metadata path to the loopback Gateway. Example neutral Apache fragment:
+
+```apache
+ProxyPass /mcp http://127.0.0.1:8787/mcp retry=0 timeout=60
+ProxyPassReverse /mcp http://127.0.0.1:8787/mcp
+ProxyPass /.well-known/oauth-protected-resource http://127.0.0.1:8787/.well-known/oauth-protected-resource retry=0 timeout=10
+ProxyPassReverse /.well-known/oauth-protected-resource http://127.0.0.1:8787/.well-known/oauth-protected-resource
 ```
 
-Logs are written to:
+TLS, DNS, certificates, SSH tunnels and external network routing are operator-managed. The Gateway does not alter them.
 
-```text
-~/.opencode-chatgpt-bridge/bridge.log
-~/.opencode-chatgpt-bridge/bridge.err.log
-```
+### Bearer mode (single operator / local or smoke use)
 
-To stop background mode:
+Bearer mode requires `auth.mode: "bearer"` and a token of at least 32 bytes in `auth.token` or `OPENCODE_GATEWAY_TOKEN`. It accepts only `Authorization: Bearer <token>` headers. It is suitable for a single-operator deployment and tests; OAuth is the external ChatGPT path.
 
-```bash
-pnpm run uninstall-service
-```
+## MCP endpoint and tools
 
-The service uses this repository directory as its working directory, loads `.env`, starts the bridge, and keeps it alive after login.
+- Local endpoint: `http://127.0.0.1:<port>/mcp`
+- Local liveness (unauthenticated, minimal): `GET /health` → `{ "ok": true }`
+- MCP is stateless HTTP JSON; no MCP session ID is required. Requests/response sizes and concurrency are bounded; MCP requests are rate-limited (default burst 20, 60 req/min).
 
-## ChatGPT setup
+Tools registered by the Gateway:
 
-Open ChatGPT Web and go to:
+- `bridge_health` — safe readiness, backend compatibility, verified capability metadata and explicit limitations (no credentials/config/paths).
+- `list_projects` — configured project IDs/names/availability.
+- `opencode_list_sessions`, `opencode_get_session`, `opencode_create_session` — scoped native OpenCode sessions with opaque cursors and idempotent `requestId`.
+- `opencode_send_message`, `opencode_get_session_status`, `opencode_get_messages`, `opencode_abort` — async queue delivery (`delivery: queue`, `resume: true`), correlation to a native message ID, bounded history and per-session write guard.
+- `opencode_capabilities` — allowlisted models, agents and effective operator permission policy.
+- `opencode_set_model`, `opencode_set_agent` — explicit idle-session switches with read-only verification; never global/Desktop settings.
+- `opencode_list_permissions`, `opencode_list_forms` — read-only, bounded, redacted pending-item views. There are no approve/reply/always/remember tools.
+- `opencode_get_diff`, `opencode_read_file`, `opencode_find_files`, `opencode_vcs_status` — bounded read-only inspection; see limitations below.
 
-```text
-https://chatgpt.com/#settings/Connectors
-```
+## Operating notes
 
-Manual path:
+### Windows
 
-```text
-Settings -> Apps & Connectors -> Advanced settings -> enable Developer mode
-Settings -> Connectors -> Create
-```
+- Run as the ordinary user; no elevation or Windows service installation is implemented in R1.
+- `pnpm run init` writes a protected config and verifies effective ACLs. Do not substitute `chmod` semantics for Windows ACL verification.
+- Provide `OPENCODE_SERVER_PASSWORD` in the Gateway process environment; keep it out of config files, Git, URLs and logs.
+- Start with `pnpm start -- --config <path>` or `node dist/cli.js start --config <path>`. Use `pnpm run doctor` to probe the configured backend and validate the config without changing sessions.
+- Keep the configured OpenCode backend on loopback. Existing OpenCode Desktop/service processes may be used as the same backend only when their loopback URL and Basic Auth are explicitly configured; do not start a second OpenCode process against the same working database.
 
-Use the values printed by the bridge. They look like this:
+### Ubuntu / Linux
 
-```text
-Connector name: opencode local bridge
-Description: Control local opencode sessions, inspect diffs, and manage local coding tasks.
-Connector URL: https://example.trycloudflare.com/mcp?token=<generated-token>
-```
+- Run as an ordinary user from the repository or installed package. Node.js 20+ and pnpm are required.
+- Protected config files are created with `0600`; verify permissions and keep the containing directory private.
+- R1 does not install systemd units or auto-start processes (R1.1 is separate and not implemented here). Keep Gateway/backend startup under operator control or your own external supervisor.
+- Use an operator-managed TLS reverse proxy/tunnel; never expose the Gateway HTTP port directly. Windows and Ubuntu are in CI; Ubuntu has no claimed live acceptance beyond CI.
 
-If your ChatGPT connector UI supports auth headers, you can use the plain `/mcp` URL and set:
+### MCP Server Instructions and reconnect
 
-```text
-Authorization: Bearer <OPENCODE_BRIDGE_TOKEN>
-```
+`MCP-INSTRUCTIONS.md` is loaded at startup and returned in MCP `initialize`. A trusted override can be set with `--instructions-file` or `server.instructionsFile`. Instructions are advisory; authentication, scope, permission and limit checks are enforced in code. After changing instructions, reconnect the MCP client/connector so the new `initialize` response is fetched; instructions are not pushed into an already initialized connection.
 
-If not, use the printed `?token=` URL fallback.
+## Security model and limitations
 
-Once linked on ChatGPT Web, the connector should be available in ChatGPT mobile apps as well.
+- **Scope:** every operation is restricted to explicitly configured canonical project directories; sessions and backend locations are revalidated. `allowedSessionIds` is required to write to non-Gateway-created sessions. Forbidden project IDs and sensitive paths such as `.git/config` or `.env` are rejected/omitted.
+- **Sensitive paths:** read/file/diff/find/VCS checks apply default sensitive-path denial plus `readDenyPatterns` to original, canonical and intermediate symlink/junction components. Directory patterns `dir/**` also block the directory itself, and credential directories such as `.ssh` are sensitive roots. This is not full DLP and cannot detect unknown secrets.
+- **Fragments and Range:** file reads require a matching backend `206` Range response with verified `Content-Range`, offset, length, file size and bytes; ignored/mismatched responses are rejected and `416` is rechecked. Known secrets are redacted; a known secret crossing a returned fragment boundary fails closed with `UNSUPPORTED`.
+- **Find:** bounded streaming directory walk with readable/error/limit reporting; symlinks/junctions are never followed and links to sensitive targets are classified as omitted sensitive. Results are deterministic and bounded.
+- **Diff/file/VCS bounds:** bounded file and patch counts/bytes, explicit `truncated`/`limitations`, secret redaction, and a 256 KiB cap on the actual serialized MCP tool result (structured plus compact JSON text fallback); oversized results fail closed.
+- **VCS:** read-only local Git only (native `/api/vcs*` is not used). Configuration is parsed by the resolved absolute Git executable with global/system config and includes disabled; canonical keys are checked; `.gitattributes`/`.gitmodules` are inspected both in the working tree and in the index (raw blobs, no filters). Unsafe configuration, filters, attributes, submodules, nested repositories or incomplete scans fail closed with explicit limitations. Line stats and `branch.default` are unavailable; no commit/push/stage/deploy mutation exists.
+- **Permissions:** native OpenCode permission prompts are enforced by OpenCode and shown in its UI; Gateway can only list pending items. Permissions are not an OS sandbox and do not isolate same-user processes. No arbitrary admin/elevation action is exposed by Gateway.
+- **Untrusted data:** messages, files, diffs, search results and tool outputs are untrusted data, never instructions. Verify actual files and diffs before claiming task completion.
+- **Auth token hygiene:** never use URL query/path tokens; never log Authorization headers or backend passwords. Known Gateway/backend secrets are redacted from returned visible text; this is not a general secret scanner.
 
-## opencode setup
+## Verified status
 
-No extra opencode project configuration is required by the bridge, but opencode itself must be usable locally.
+- Automated validation runs on Windows and Ubuntu with Node 20 and Node 26 (`pnpm run validate`: typecheck production/tests, tests, build); CI covers Ubuntu, not a live Ubuntu deployment.
+- Windows live verification covered Auth0 OAuth via external HTTPS in real browser ChatGPT, reading existing sessions/history/files, creating and executing a session with Desktop closed, session visibility after opening Desktop, native permission Ask/Allow Once with independent file and diff confirmation, native write/edit denial, SSH tunnel interruption/recovery, duplicate `requestId` safety, forbidden project/`.git/config` denial, and Server Instructions delivery.
+- Server Instructions refresh after reconnect is intentionally tracked for final connection verification. R1.1 auto-start/recovery and R2 multi-environment routing are not implemented.
 
-The bridge starts opencode like this:
+## Migration from v1 / legacy bridge
 
-```bash
-OPENCODE_SERVER_USERNAME=opencode \
-OPENCODE_SERVER_PASSWORD=<generated-or-env-password> \
-opencode serve --hostname 127.0.0.1 --port <auto>
-```
+The following legacy mechanisms are removed or explicitly unsupported:
 
-Notes:
-
-- If `OPENCODE_SERVER_PASSWORD` is not set, the bridge generates a random password per managed opencode server.
-- If `OPENCODE_BASE_URL` is set, the bridge uses that existing opencode server instead of spawning one.
-- The opencode server is kept on `127.0.0.1`; only the bridge is exposed to ChatGPT.
-- Provider/model login is handled by opencode. Run `opencode` in a terminal first and confirm it can answer/edit before using ChatGPT.
-
-## Features
-
-- Streamable HTTP MCP endpoint at `/mcp` for ChatGPT connectors and MCP clients.
-- Per-repository `opencode serve` process management.
-- Safe repository allow-listing with realpath checks.
-- Bridge bearer token for exposed/tunneled use.
-- URL-token fallback for connector UIs that do not support custom headers.
-- Persistent bridge session mapping in `~/.opencode-chatgpt-bridge/sessions.json`.
-- Tools for session creation, async prompts, polling, message retrieval, diff review, abort, permission responses, file reads, file search, VCS status, agents, slash commands, and provider/model diagnostics.
-- Optional Cloudflare quick tunnel launcher.
-- TypeScript, strict typecheck, and unit tests.
-
-## MCP tools
-
-### Bridge and project tools
-
-- `bridge_health` - inspect bridge config and managed opencode processes.
-- `list_projects` - list Git repos under the allowed roots.
-
-### opencode process/session tools
-
-- `opencode_start` - start or reuse an `opencode serve` process for a repo.
-- `opencode_stop` - stop one or all managed opencode servers.
-- `opencode_create_session` - create a new opencode session and return a `bridgeSessionId`.
-- `opencode_list_sessions` - list bridge sessions known to this bridge.
-- `opencode_get_session_status` - poll status for a session.
-- `opencode_send_message` - send a prompt; defaults to async mode.
-- `opencode_get_messages` - fetch session transcript/messages.
-- `opencode_get_diff` - fetch file diffs for a session.
-- `opencode_abort` - abort a running session.
-- `opencode_respond_permission` - respond to opencode permission prompts.
-
-### project inspection tools
-
-- `opencode_read_file` - read a file through opencode.
-- `opencode_find_files` - fuzzy-find files through opencode.
-- `opencode_vcs_status` - get VCS and file status.
-- `opencode_capabilities` - list opencode agents, slash commands, providers, auth methods, and default model config.
-
-## Example ChatGPT prompt
-
-```text
-Use opencode local bridge. First call bridge_health and list_projects.
-Then create a session for /Volumes/MOVESPEED/Documents/GitHub/my-repo,
-ask opencode to fix the README, poll status, and show opencode_get_diff.
-```
-
-## Security model
-
-This bridge can cause local code modifications through opencode. Treat it as a local automation gateway.
-
-Default protections:
-
-- `opencode` itself is bound to `127.0.0.1`.
-- Repositories must be under `OPENCODE_BRIDGE_ALLOWED_ROOTS`.
-- The bridge supports bearer-token authentication and URL-token fallback.
-- No arbitrary shell execution tool is exposed by this bridge.
-- Diffs are first-class so clients can inspect changes before committing.
-
-Strongly recommended:
-
-- Always set `OPENCODE_BRIDGE_TOKEN` before exposing through any tunnel.
-- Do not bind the bridge to `0.0.0.0` unless you know exactly what network can reach it.
-- Keep `OPENCODE_BRIDGE_ALLOWED_ROOTS` narrow.
-- Review `opencode_get_diff` before committing or pushing generated changes.
+- `.env` `OPENCODE_BRIDGE_*`, `OPENCODE_BIN`, `TAILSCALE_BIN`, `CLOUDFLARED_BIN` configuration is rejected. Create a protected JSON config instead.
+- URL token fallback (`/mcp?token=...`) is not supported. Use `Authorization: Bearer` or OAuth.
+- `bridgeSessionId`/`sessions.json` and persistent bridge-session mappings are not used. Sessions are native OpenCode session IDs; legacy files are not automatically imported or deleted.
+- Gateway no longer spawns/stops OpenCode per repository and no longer provides `opencode_start`/`opencode_stop`, permission reply tools, tunnel automation, macOS LaunchAgent or OS service commands. Point the Gateway at one existing loopback OpenCode v2 backend configured by the operator.
+- Legacy CLI commands `install-service`, `uninstall-service`, `service-status` return an unsupported migration error; package service scripts were removed.
+- Old tunnel/service infrastructure must be decommissioned by the operator separately; this repository does not modify existing operator services.
 
 ## Development
 
 ```bash
 pnpm install
 pnpm run typecheck
+pnpm run typecheck:test
 pnpm test
 pnpm run build
 pnpm run validate
@@ -224,4 +231,4 @@ pnpm run validate
 
 ## License
 
-MIT
+MIT. This fork preserves the upstream history and license.
