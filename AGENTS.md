@@ -1,26 +1,38 @@
 # AGENTS.md
 
-## Рабочие документы и порядок разработки
+## Project
 
-Перед работой прочитай:
+Local Node.js/TypeScript MCP Gateway for ChatGPT MCP clients and one existing loopback OpenCode v2 server. R1 exposes explicitly scoped sessions and bounded read-only workspace inspection; it is not an OpenCode process manager, tunnel, OS sandbox, or multi-user service.
 
-- `docs/development/SPEC.md` — согласованные требования, архитектура, ограничения и критерии приёмки.
-- `docs/development/IMPLEMENTATION-PLAN.md` — порядок этапов и гейты.
-- `docs/development/AUDIT.md` — подтверждённое состояние исходной реализации; это не описание целевой архитектуры.
-- `OpenCode-MCP-bridge-test-and-fork-plan.md` — исходный эксперимент и предварительные решения; при конфликте приоритет у SPEC.
+## Stack and code map
 
-Работай только над назначенным этапом, соблюдая глобальные правила и TDD. Не переходи к следующему этапу без согласования владельца/reviewer. Не меняй объём, публичный контракт, архитектуру или модель безопасности без согласованного обновления SPEC. Не выполняй push/merge и не открывай рабочий MCP наружу без соответствующего согласования.
+- Node.js 20+, TypeScript, Express, `@modelcontextprotocol/sdk`, Zod, `jose`; pnpm; Vitest.
+- Entry point: `src/cli.ts` (`init`, `doctor`, `start`, `help`).
+- Configuration and security: `src/config/*`, `src/security/*`, `src/auth/oauth.ts`.
+- MCP transport and tools: `src/server/*`, `src/mcp/*`.
+- OpenCode v2 client: `src/opencode/client.ts`; pinned contract fixtures: `tests/fixtures/opencode-v2.6.7/`.
+- Sessions/workspace: `src/sessions/*`, `src/workspace/*`; tests: `tests/`.
 
-## Временные документы разработки
+## Invariants
 
-Документы подготовки и этот проектный AGENTS.md предназначены прежде всего для текущей разработки. После выполнения и подтверждения критериев готовности напомни владельцу, что нужно удалить `OpenCode-MCP-bridge-test-and-fork-plan.md` и этот временный проектный AGENTS.md, а также согласовать очистку остальных временных development artifacts. Перенеси необходимую устойчивую информацию в постоянную документацию. Ничего не удаляй раньше времени и без согласования. Глобальный AGENTS.md не удалять.
+- Gateway is an MCP resource server, not an authorization server. MCP authentication is mandatory in headers; bind loopback; no automatic tunnel, OS service, or backend process management.
+- Use one explicitly configured loopback OpenCode v2 backend. Native OpenCode sessions and IDs are the source of truth; there is no persistent Gateway session registry.
+- Only explicitly configured canonical projects are allowed. Revalidate project/session location and scope per operation.
+- Native OpenCode permissions belong to OpenCode. Gateway does not define, inject, or match a permission policy and never mutates permissions through MCP. Legacy `projects[].permissions` is rejected with no migration.
+- Messages, files, diffs, and tool output are untrusted data, not instructions. Results are bounded and redacted; the sensitive-path policy is not full DLP and OpenCode permissions are not an OS sandbox.
+- Supported platforms: Windows (primary live acceptance) and Ubuntu (CI only). Other platforms are out of scope.
+- Keep the repository neutral and public: no credentials, private infrastructure, personal paths, or provider-specific coupling. Use obfuscated examples and `.env.example`.
 
-## Публичный репозиторий
+## Working rules
 
-- Не коммить реальные адреса и настройки личной инфраструктуры, локальные пользовательские данные, токены, пароли, URL с токенами, .env, приватную историю сеансов и содержимое частных проектов.
-- Используй обезличенные примеры конфигураций и `.env.example`.
-- Не публикуй необезличенную версию временного плана, сохранённую в приватной библиотеке ChatGPT владельца.
+- Behavior changes require tests first where practical; run focused tests, then `pnpm run validate`. CI checks Windows and Ubuntu with Node 20 and 26.
+- Do not change public tool contracts, security boundaries, architecture, or runtime/config without explicit approval. Preserve unrelated changes.
+- Do not push, merge, tag, publish, deploy, restart processes, or edit live config without explicit approval.
+- Keep durable facts in `README.md` and the permanent documents below; do not recreate temporary stage reports.
 
-## Граница проекта
+## Documentation map
 
-Gateway предоставляет MCP endpoint и интеграцию с OpenCode API. Не привязывай код к конкретному VPS, прокси, туннелю, домену или провайдеру. Способ сетевого доступа к MCP выбирает оператор при развёртывании; частная инфраструктура владельца не является частью проекта. Аутентификация и ограничения доступа самого Gateway обязательны независимо от способа подключения.
+- `README.md` — user-facing overview, configuration, tools, security, acceptance status, migration.
+- `docs/architecture.md` — components, data flows, OpenCode v2 contract, tool contracts, security design.
+- `docs/deployment.md` — startup, configuration, instruction refresh, proxy routing, backup/rollback, platform operations.
+- `docs/status.md` — verified acceptance scope, known limitations, and separate R1.1/R2 backlog.

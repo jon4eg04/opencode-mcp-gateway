@@ -12,6 +12,12 @@ ChatGPT / MCP client
 
 The Gateway is a **resource server**, not an authorization server. It supports MCP OAuth 2.1 resource-server validation against an external authorization server (such as Auth0) and a single-operator Bearer mode.
 
+## Documentation
+
+- [Architecture and contracts](docs/architecture.md) — components, OpenCode v2 contract, MCP tool contracts, security design.
+- [Deployment and operations](docs/deployment.md) — setup, configuration, instructions refresh, proxy routing, verification and rollback.
+- [Status and backlog](docs/status.md) — acceptance summary, known limitations, separate R1.1/R2 backlog.
+
 ## Requirements
 
 - Node.js 20+ and pnpm.

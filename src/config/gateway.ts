@@ -140,7 +140,7 @@ function assertNoLegacyEnvironment(env: NodeJS.ProcessEnv): void {
   );
   if (legacy.length > 0) {
     throw new UserError(
-      `Legacy environment variable(s) ${legacy.join(", ")} are not supported; migrate to the JSON gateway config and see docs/development/STAGE-1-DESIGN.md`
+      `Legacy environment variable(s) ${legacy.join(", ")} are not supported; migrate to the JSON gateway config and see docs/deployment.md`
     );
   }
 }
