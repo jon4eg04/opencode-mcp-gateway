@@ -10,6 +10,7 @@
   "files": [
     "dist",
     "MCP-INSTRUCTIONS.md",
+    "gateway.config.example.json",
     "README.md",
     "LICENSE"
   ],
@@ -22,10 +23,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
-    "validate": "pnpm run typecheck && pnpm run typecheck:test && pnpm test && pnpm run build",
-    "install-service": "node dist/cli.js install-service",
-    "uninstall-service": "node dist/cli.js uninstall-service",
-    "service-status": "node dist/cli.js service-status"
+    "validate": "pnpm run typecheck && pnpm run typecheck:test && pnpm test && pnpm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

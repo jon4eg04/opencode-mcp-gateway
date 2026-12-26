@@ -591,9 +591,9 @@ describe("stage 4 review fixes", () => {
     for (const capability of capabilities) {
       expect(typeof capability.available, capability.id).toBe("boolean");
       if (capability.id === "model_tool_action_enforcement") {
-        expect(capability.verification).toBe("unverified");
-        expect(capability.available).toBe(false);
-        expect(capability.scope).toMatch(/model|runtime|safety/i);
+        expect(capability.verification).toBe("live");
+        expect(capability.available).toBe(true);
+        expect(capability.scope).toMatch(/permission|enforcement|safety/i);
       } else {
         expect(capability.verification, capability.id).toBe("live");
         expect(capability.scope).toMatch(/mcp/i);
@@ -601,7 +601,11 @@ describe("stage 4 review fixes", () => {
     }
     expect(JSON.stringify(health.limitations)).toMatch(/allowedSessionIds|deny-all/i);
     expect(JSON.stringify(health.limitations)).toMatch(/Desktop|another process|process/i);
-    expect(JSON.stringify(health.limitations)).toMatch(/tool-call|tool action|unverified/i);
+    expect(JSON.stringify(health.limitations)).toMatch(/Allow Once|permission/i);
+    expect(JSON.stringify(health.verification)).toMatch(/auth0_oauth_external_https/i);
+    expect(JSON.stringify(health.verification)).toMatch(/ciOnly|ubuntu/i);
+    expect(JSON.stringify(health.verification)).not.toMatch(/liveUbuntu|ubuntuLive/i);
+    expect(JSON.stringify(health.verification)).toMatch(/refresh_after_reconnect|reconnect/i);
     expect(JSON.stringify(health)).not.toContain(VALID_TOKEN);
     expect(JSON.stringify(health)).not.toContain(BACKEND_PASSWORD);
 
