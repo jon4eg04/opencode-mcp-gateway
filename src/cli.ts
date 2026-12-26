@@ -2,8 +2,17 @@
 import process from "node:process";
 import { initConfig } from "./config/bootstrap.js";
 import { formatUserError, UserError } from "./errors.js";
-import { loadConfig, parseCliOptions, type GatewayConfig } from "./config/gateway.js";
+import {
+  loadConfig,
+  loadMigrationConfig,
+  parseCliOptions,
+  type GatewayConfig
+} from "./config/gateway.js";
 import { OpencodeClient, OpencodeClientError } from "./opencode/client.js";
+import {
+  migrateLegacyPermissions,
+  type MigrationReport
+} from "./sessions/permission-migration.js";
 import { createRuntime, startHttpServer } from "./server/http.js";
 
 const CONFIG_OPTIONS = new Set([
@@ -21,6 +30,7 @@ function printHelp(): void {
 Usage:
   opencode-chatgpt-bridge init [--config <path>] [--force]
   opencode-chatgpt-bridge doctor [--config <path>] [options]
+  opencode-chatgpt-bridge migrate-permissions [--config <path>] [--opencode-url <url>] [--apply]
   opencode-chatgpt-bridge start [--config <path>] [options]
   opencode-chatgpt-bridge help
 
@@ -32,6 +42,7 @@ Options:
   --instructions-file <path>  Trusted MCP Server Instructions override
   --opencode-url <url>        Existing loopback OpenCode v2 backend URL
   --force                     Explicitly replace a protected config in init
+  --apply                     Write legacy permission migration changes (default is dry-run)
 
 Configuration is loaded from --config or OPENCODE_GATEWAY_CONFIG.
 Tunnel and OS service management are outside the Gateway; configure the network
@@ -72,6 +83,30 @@ function printDoctorReport(config: GatewayConfig, backendVersion: string): void 
   );
 }
 
+function printMigrationReport(report: MigrationReport): void {
+  console.log(
+    report.dryRun
+      ? "Permission migration dry run (no changes written). Re-run with --apply to patch sessions."
+      : "Permission migration applied."
+  );
+  for (const project of report.projects) {
+    const action = report.dryRun ? "would migrate" : "migrated";
+    const reconciled =
+      project.reconciled > 0 ? `, ${project.reconciled} reconciled after uncertain response` : "";
+    console.log(
+      `${project.projectId}: ${project.migrated} session(s) ${action}${reconciled}, ${project.skipped} skipped`
+    );
+    for (const preview of project.previews) {
+      console.log(
+        `  - ${preview.sessionId}: remove ${preview.removeRuleCount} legacy rule(s), preserve ${preview.keepRuleCount} trailing rule(s)`
+      );
+    }
+  }
+  console.log(
+    `Total: ${report.migrated} migrated, ${report.reconciled} reconciled, ${report.skipped} skipped`
+  );
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const first = argv[0];
@@ -106,6 +141,13 @@ async function main(): Promise<void> {
     const config = loadConfig(rest);
     const version = await probeBackend(config);
     printDoctorReport(config, version);
+    return;
+  }
+
+  if (command === "migrate-permissions") {
+    const config = loadMigrationConfig(rest);
+    const report = await migrateLegacyPermissions(config);
+    printMigrationReport(report);
     return;
   }
 

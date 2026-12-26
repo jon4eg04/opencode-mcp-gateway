@@ -23,11 +23,6 @@ import {
   type ProjectConfig
 } from "../security/projects.js";
 import {
-  effectivePermissionPolicy,
-  permissionPoliciesEqual,
-  type PermissionRule
-} from "../security/permissions.js";
-import {
   MessageCursorStore,
   SessionCursorStore,
   type MessageCursorContext,
@@ -278,7 +273,6 @@ export type GetCapabilitiesResult = {
   projectId: string;
   models: PublicModel[];
   agents: PublicAgent[];
-  permissionPolicy: { rules: PermissionRule[] };
 };
 
 export type SetModelInput = {
@@ -429,7 +423,6 @@ type ExpectedCreateSession = {
   title: string;
   agent?: string;
   model?: { providerID: string; id: string; variant?: string };
-  policy: PermissionRule[];
   fingerprint: string;
 };
 
@@ -844,7 +837,6 @@ export class SessionAccessor {
       const agent = input.agent === undefined ? undefined : this.validateAgentId(input.agent);
       const model =
         input.model === undefined ? undefined : this.validateModelRefInput(input.model);
-      const policy = effectivePermissionPolicy(project);
 
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
@@ -855,7 +847,6 @@ export class SessionAccessor {
         title,
         ...(agent !== undefined ? { agent } : {}),
         ...(model !== undefined ? { model } : {}),
-        policy,
         fingerprint
       };
       const existing = await this.lookupExistingCreateSession(nativeId, operation);
@@ -886,8 +877,7 @@ export class SessionAccessor {
                   version: 1,
                   fingerprint
                 }
-              },
-              permissions: policy.map((rule) => ({ ...rule }))
+              }
             },
             { deadlineAt }
           )
@@ -1363,7 +1353,7 @@ export class SessionAccessor {
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
       const rawSession = await this.getRawGuardedSession(project, input.sessionId, operation);
-      this.assertControlledSession(project, rawSession, { requirePolicy: false });
+      this.assertControlledSession(project, rawSession);
       const interrupted = await this.backend(operation, (deadlineAt) =>
         this.client.interruptSession(input.sessionId, { resume: false }, { deadlineAt })
       );
@@ -1401,10 +1391,7 @@ export class SessionAccessor {
           ),
           available: isModelAvailable(model)
         })),
-        agents: agents.map((agent) => this.toPublicAgent(agent)),
-        permissionPolicy: {
-          rules: effectivePermissionPolicy(project).map((rule) => ({ ...rule }))
-        }
+        agents: agents.map((agent) => this.toPublicAgent(agent))
       };
     } catch (error) {
       throw mapClientError(error);
@@ -2204,13 +2191,6 @@ export class SessionAccessor {
         false
       );
     }
-    if (!permissionPoliciesEqual(session.permissions, expected.policy)) {
-      throw new ToolError(
-        "PROTOCOL",
-        "OpenCode backend did not apply the required session permission policy",
-        false
-      );
-    }
     return storedFingerprint;
   }
 
@@ -2375,22 +2355,11 @@ export class SessionAccessor {
 
   private assertControlledSession(
     project: ProjectConfig,
-    session: OpencodeSession,
-    options: { requirePolicy?: boolean } = {}
+    session: OpencodeSession
   ): void {
-    if (
-      options.requirePolicy !== false &&
-      !permissionPoliciesEqual(session.permissions, effectivePermissionPolicy(project))
-    ) {
-      throw new ToolError(
-        "SCOPE",
-        "Session permission policy is not compatible with Gateway control operations",
-        false
-      );
-    }
     const managed = isGatewayManagedSession(session.metadata);
     const allowedByOwner = project.allowedSessionIds?.includes(session.id) ?? false;
-    if (!managed && !allowedByOwner) {
+    if (!managed && !allowedByOwner && project.allowAllSessions !== true) {
       throw new ToolError(
         "SCOPE",
         "Session was not created by Gateway and is not explicitly allowed for control operations",

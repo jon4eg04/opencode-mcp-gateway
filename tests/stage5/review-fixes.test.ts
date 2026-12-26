@@ -39,7 +39,7 @@ afterEach(async () => {
 });
 
 async function startFixture(options: {
-  projectPermissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
+  allowAllSessionsA?: boolean;
   allowedSessionIdsA?: string[];
   behavior?: NonNullable<Parameters<typeof startSessionBackend>[0]>["behavior"];
 } = {}): Promise<Fixture> {
@@ -62,7 +62,7 @@ async function startFixture(options: {
       ...(options.allowedSessionIdsA
         ? { allowedSessionIds: options.allowedSessionIdsA }
         : {}),
-      ...(options.projectPermissions ? { permissions: options.projectPermissions } : {})
+      ...(options.allowAllSessionsA ? { allowAllSessions: true } : {})
     },
     { id: "project-b", name: "Project B", directory: projectB }
   ];
@@ -223,9 +223,8 @@ describe("stage 5 residual review fixes", () => {
     );
   });
 
-  it("allows aborting a managed or owner-allowed session after an operator policy change while writes still require the current policy", async () => {
+  it("keeps managed and explicitly allowed sessions writable after native permission changes", async () => {
     const fixture = await startFixture({
-      projectPermissions: [{ action: "edit", resource: "safe.txt", effect: "allow" }],
       allowedSessionIdsA: ["ses_allowed_old_policy"]
     });
     const oldPolicy = [{ action: "*", resource: "*", effect: "deny" }];
@@ -286,22 +285,23 @@ describe("stage 5 residual review fixes", () => {
       )
     ).toHaveLength(2);
 
-    expectToolError(
-      await callTool(fixture.connection, "opencode_send_message", {
-        projectId: "project-a",
-        sessionId: "ses_managed_old_policy",
-        text: "Policy changed; must not send",
-        requestId: "old-policy-send"
-      }),
-      "SCOPE"
-    );
-    expectToolError(
+    const switched = expectSuccess(
       await callTool(fixture.connection, "opencode_set_agent", {
         projectId: "project-a",
         sessionId: "ses_managed_old_policy",
         agent: "plan"
-      }),
-      "SCOPE"
+      })
     );
+    expect(switched.agent).toMatchObject({ id: "plan" });
+
+    const sent = expectSuccess(
+      await callTool(fixture.connection, "opencode_send_message", {
+        projectId: "project-a",
+        sessionId: "ses_managed_old_policy",
+        text: "Native policy changed; authorized session remains writable",
+        requestId: "old-policy-send"
+      })
+    );
+    expect(sent.accepted).toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 # Owner-approved existing-session adoption (design only)
 
 Дата: 2026-12-26.
-Статус: проект решения; в текущем патче политика допуска существующих сессий не менялась.
+Статус: заменено согласованным решением в `SPEC.md` §4.1 и этапом 11 `IMPLEMENTATION-PLAN.md`. Ниже сохранён исходный проектный разбор; актуальная модель: native permissions OpenCode наследуются без policy match, управление существующими сессиями — через `allowedSessionIds` или `allowAllSessions: true`, а legacy permissions Gateway мигрируются явной CLI-процедурой.
 
 ## Текущее поведение
 

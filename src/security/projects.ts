@@ -6,17 +6,13 @@ import {
   normalizeProjectRelativePath,
   validateReadDenyPatterns
 } from "./file-policy.js";
-import {
-  validateConfiguredPermissionRules,
-  type PermissionRule
-} from "./permissions.js";
 
 export type ProjectInput = {
   id: string;
   name: string;
   directory: string;
   allowedSessionIds?: string[];
-  permissions?: PermissionRule[];
+  allowAllSessions?: boolean;
   readDenyPatterns?: string[];
 };
 
@@ -25,7 +21,7 @@ export type ProjectConfig = {
   name: string;
   directory: string;
   allowedSessionIds?: string[];
-  permissions?: PermissionRule[];
+  allowAllSessions?: boolean;
   readDenyPatterns?: string[];
 };
 
@@ -129,14 +125,19 @@ export function validateProjects(inputs: ProjectInput[]): ProjectConfig[] {
       }
       allowedSessionIds = [...new Set(input.allowedSessionIds)];
     }
-    const permissions = validateConfiguredPermissionRules(input.permissions);
+    if (
+      input.allowAllSessions !== undefined &&
+      typeof input.allowAllSessions !== "boolean"
+    ) {
+      throw new UserError(`Project ${id} allowAllSessions must be a boolean`);
+    }
     const readDenyPatterns = validateReadDenyPatterns(input.readDenyPatterns);
     projects.push({
       id,
       name,
       directory: canonical,
       ...(allowedSessionIds ? { allowedSessionIds } : {}),
-      ...(permissions !== undefined ? { permissions } : {}),
+      ...(input.allowAllSessions === true ? { allowAllSessions: true } : {}),
       ...(readDenyPatterns !== undefined ? { readDenyPatterns } : {})
     });
   }

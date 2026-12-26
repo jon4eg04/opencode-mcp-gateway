@@ -10,10 +10,10 @@
   },
   "subset": {
     "path": "openapi-subset.json",
-    "bytes": 198781,
-    "sha256": "ECEF454B03726361650308760B2E40637C57478E8B3DFD725A4168E6530F93AE",
+    "bytes": 202148,
+    "sha256": "4DA269E08923565CABB1DB7DD55FDA92819EC6A6129E96A90016E4A4EA44C499",
     "paths": 30,
-    "operations": 31,
+    "operations": 32,
     "schemas": 154
   },
   "selectedOperations": [
@@ -41,6 +41,11 @@
       "method": "GET",
       "path": "/api/session/{sessionID}",
       "operationId": "session.get"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/session/{sessionID}",
+      "operationId": "session.update"
     },
     {
       "method": "POST",

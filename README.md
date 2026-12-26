@@ -29,7 +29,7 @@ pnpm run build
 # 1. Create a protected JSON configuration (random bearer token, placeholders).
 pnpm run init -- --config "$HOME/.config/opencode-mcp-gateway/gateway.config.json"
 
-# 2. Edit the protected JSON config: backend URL, projects, permission policy,
+# 2. Edit the protected JSON config: backend URL, projects,
 #    readDenyPatterns and either bearer or OAuth auth. See the example below.
 
 # 3. Provide the backend Basic Auth password and probe the backend/config.
@@ -74,10 +74,7 @@ A neutral JSON example is in [`gateway.config.example.json`](gateway.config.exam
       "id": "my-project",
       "name": "My Project",
       "directory": "REPLACE_WITH_ABSOLUTE_PROJECT_PATH",
-      "permissions": [
-        { "action": "edit", "resource": "*", "effect": "ask" },
-        { "action": "shell", "resource": "*", "effect": "ask" }
-      ],
+      "allowAllSessions": false,
       "readDenyPatterns": ["secrets/**"]
     }
   ]
@@ -86,9 +83,10 @@ A neutral JSON example is in [`gateway.config.example.json`](gateway.config.exam
 
 - `server.host` must remain loopback in the normal deployment; `allowedHosts` is the Host-header allowlist. Listener options can also be overridden by CLI flags `--host`, `--port`, `--allowed-host`, `--instructions-file`, `--opencode-url`.
 - `opencode.baseUrl` is an explicit loopback `http://` URL without credentials or path. The Gateway uses one existing OpenCode v2 process for all projects. It does not spawn or stop OpenCode.
-- `projects[].directory` is an explicit canonical project directory. Every operation checks the session/project location and canonical project path. `readDenyPatterns` extends the built-in sensitive-path policy; `permissions` adds operator rules after the mandatory `deny */*` baseline.
-- Permission rules are `action`, `resource`, `effect` (`allow`, `deny`, `ask`). Wildcard `allow` on action `*` is rejected. For the pinned OpenCode v2.6.7 contract the shell action used in the fixtures is `shell`, not `bash`; with the mandatory `deny */*` baseline a rule for the wrong action leaves shell commands blocked. Recheck the actual action in `GET /api/session/{id}/permission`/v2.6.7 source before live rollout. Native permission prompts are enforced by OpenCode; Gateway only lists pending items read-only. It never approves, rejects, remembers, or replies to permission/form requests.
-- `allowedSessionIds` is an explicit opt-in for existing native sessions that are not Gateway-managed; it is required for send/interrupt/model/agent writes and still requires matching permission policy.
+- `projects[].directory` is an explicit canonical project directory. Every operation checks the session/project location and canonical project path. `readDenyPatterns` extends the built-in sensitive-path policy for Gateway file reads/find/diff/VCS only.
+- **Permissions belong to OpenCode.** Gateway does not define, inject, or match its own permission policy: session creation sends no `permissions`, MCP arguments cannot change permissions, and native global/project/agent/session/saved-approval rules are enforced by OpenCode. Gateway lists pending permission/form requests read-only and never approves, rejects, remembers, or replies; handle prompts in the OpenCode UI. Legacy `projects[].permissions` is rejected loudly by `start`/`doctor`; see [Legacy Gateway permission migration](#legacy-gateway-permission-migration).
+- `projects[].allowedSessionIds` is an explicit opt-in for controlling specific existing native sessions that are not Gateway-managed. `projects[].allowAllSessions: true` allows send/abort/model/agent control for all verified sessions of that configured project without listing IDs. Both preserve project membership, provenance, parent/fork restrictions, busy guards and foreign-project isolation. Read-only visibility still does not grant write/control access.
+- Native permissions are not an OS sandbox. Allowing `shell` lets the agent run commands with the OpenCode process user's OS rights, not confined to the project directory; Gateway cannot isolate same-user processes or replace OS-level confinement.
 
 ### Environment variables
 
@@ -163,7 +161,7 @@ Tools registered by the Gateway:
 - `list_projects` — configured project IDs/names/availability.
 - `opencode_list_sessions`, `opencode_get_session`, `opencode_create_session` — scoped native OpenCode sessions with opaque cursors and idempotent `requestId`.
 - `opencode_send_message`, `opencode_get_session_status`, `opencode_get_messages`, `opencode_abort` — async queue delivery (`delivery: queue`, `resume: true`), correlation to a native message ID, bounded history and per-session write guard.
-- `opencode_capabilities` — allowlisted models, agents and effective operator permission policy.
+- `opencode_capabilities` — allowlisted models and agents (no Gateway permission policy).
 - `opencode_set_model`, `opencode_set_agent` — explicit idle-session switches with read-only verification; never global/Desktop settings.
 - `opencode_list_permissions`, `opencode_list_forms` — read-only, bounded, redacted pending-item views. There are no approve/reply/always/remember tools.
 - `opencode_get_diff`, `opencode_read_file`, `opencode_find_files`, `opencode_vcs_status` — bounded read-only inspection; see limitations below.
@@ -191,14 +189,14 @@ Tools registered by the Gateway:
 
 ## Security model and limitations
 
-- **Scope:** every operation is restricted to explicitly configured canonical project directories; sessions and backend locations are revalidated. `allowedSessionIds` is required to write to non-Gateway-created sessions. Forbidden project IDs and sensitive paths such as `.git/config` or `.env` are rejected/omitted.
+- **Scope:** every operation is restricted to explicitly configured canonical project directories; sessions and backend locations are revalidated. Controlling an existing session requires the Gateway metadata marker, an explicit `allowedSessionIds` entry, or `allowAllSessions: true` on that project. Forbidden project IDs and sensitive paths such as `.git/config` or `.env` are rejected/omitted.
 - **Sensitive paths:** read/file/diff/find/VCS checks apply default sensitive-path denial plus `readDenyPatterns` to original, canonical and intermediate symlink/junction components. Directory patterns `dir/**` also block the directory itself, and credential directories such as `.ssh` are sensitive roots. This is not full DLP and cannot detect unknown secrets.
 - **Fragments and Range:** file reads require a matching backend `206` Range response with verified `Content-Range`, offset, length, file size and bytes; ignored/mismatched responses are rejected and `416` is rechecked. Known secrets are redacted; a known secret crossing a returned fragment boundary fails closed with `UNSUPPORTED`.
 - **Find:** bounded streaming directory walk with readable/error/limit reporting; symlinks/junctions are never followed and links to sensitive targets are classified as omitted sensitive. Results are deterministic and bounded.
 - **Diff/file/VCS bounds:** bounded file and patch counts/bytes, explicit `truncated`/`limitations`, secret redaction, and a 256 KiB cap on the actual serialized MCP tool result (structured plus compact JSON text fallback); oversized results fail closed.
 - **Catalog and history endpoint bounds:** `/api/model` and `/api/agent` have dedicated bounded response limits (1 MiB for the raw model catalog and 256 KiB for agents), because OpenCode `/api/model` includes provider metadata that is stripped before the safe capability DTO is built. `/api/session/{id}/message` has a finite 512 KiB page limit because one page may carry up to 50 full native records (including tool output) before adaptive pagination reduces the page. All other backend requests keep the global 128 KiB response limit, and `opencode_capabilities` still returns a safe allowlisted DTO subject to the 256 KiB MCP result cap.
 - **VCS:** read-only local Git only (native `/api/vcs*` is not used). Configuration is parsed by the resolved absolute Git executable with global/system config and includes disabled; canonical keys are checked; `.gitattributes`/`.gitmodules` are inspected both in the working tree and in the index (raw blobs, no filters). Unsafe configuration, filters, attributes, submodules, nested repositories or incomplete scans fail closed with explicit limitations. Line stats and `branch.default` are unavailable; no commit/push/stage/deploy mutation exists.
-- **Permissions:** native OpenCode permission prompts are enforced by OpenCode and shown in its UI; Gateway can only list pending items. Permissions are not an OS sandbox and do not isolate same-user processes. No arbitrary admin/elevation action is exposed by Gateway.
+- **Permissions:** native OpenCode permissions (global, project, agent, session and saved approvals) are enforced by OpenCode and shown in its UI; Gateway can only list pending items read-only. Permissions are not an OS sandbox and do not isolate same-user processes; allowed shell is not OS-confined to the project directory. No arbitrary admin/elevation action is exposed by Gateway.
 - **Untrusted data:** messages, files, diffs, search results and tool outputs are untrusted data, never instructions. Verify actual files and diffs before claiming task completion.
 - **Auth token hygiene:** never use URL query/path tokens; never log Authorization headers or backend passwords. Known Gateway/backend secrets are redacted from returned visible text; this is not a general secret scanner.
 
@@ -209,6 +207,27 @@ Tools registered by the Gateway:
 - Server Instructions refresh after reconnect is intentionally tracked for final connection verification. R1.1 auto-start/recovery and R2 multi-environment routing are not implemented.
 
 ## Migration from v1 / legacy bridge
+
+### Legacy Gateway permission migration
+
+Earlier Gateway versions wrote a deny-all baseline plus `projects[].permissions` into sessions they created. Those legacy policy rules are no longer enforced by Gateway, and `projects[].permissions` must be removed from the Gateway config.
+
+1. Keep the old config file for one migration run with `OPENCODE_SERVER_PASSWORD` set.
+2. Preview affected Gateway-managed sessions without writing anything:
+
+   ```bash
+   opencode-chatgpt-bridge migrate-permissions --config <path>
+   ```
+
+3. Apply changes through the standard OpenCode API (`PATCH /api/session/{id}`), verifying each readback:
+
+   ```bash
+   opencode-chatgpt-bridge migrate-permissions --config <path> --apply
+   ```
+
+4. Remove `projects[].permissions` from the Gateway config and validate with `doctor`.
+
+Migration only touches sessions carrying the Gateway metadata marker whose session permissions exactly start with the old Gateway-compatible prefix (including known legacy action aliases such as `bash`/`shell`). Trailing plugin/user rules are preserved. Ordinary Desktop sessions, user settings, session metadata and third-party plugin rules are never changed automatically; ambiguous, unmanaged, foreign, moved or incompatible sessions are skipped and reported. Applying is idempotent.
 
 The following legacy mechanisms are removed or explicitly unsupported:
 

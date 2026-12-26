@@ -3,7 +3,6 @@ import { createServer, request as httpRequest } from "node:http";
 import type { Server as HttpServer } from "node:http";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +12,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createProtectedFile } from "../../src/security/secure-file.js";
 import { startHttpServer } from "../../src/server/http.js";
 import { fixturePath } from "../helpers/opencode-v2-mock.js";
+import { getFreeTestPort, listenOnFreeTestPort } from "../helpers/test-port.js";
 
 export const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 export const tsxCli = createRequire(import.meta.url).resolve("tsx/cli");
@@ -28,7 +28,7 @@ export type FixtureProject = {
   name: string;
   directory: string;
   allowedSessionIds?: string[];
-  permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
+  allowAllSessions?: boolean;
 };
 
 export type JsonConfig = {
@@ -168,15 +168,7 @@ export async function runCli(
 }
 
 export async function freePort(): Promise<number> {
-  return await new Promise<number>((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
+  return await getFreeTestPort();
 }
 
 export type MockOpencode = {
@@ -198,12 +190,7 @@ export async function startMockOpencode(): Promise<MockOpencode> {
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({ _tag: "NotFoundError", message: "Not found" }));
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
+  const port = await listenOnFreeTestPort(server);
   return {
     url: `http://127.0.0.1:${port}`,
     requests,

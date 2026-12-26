@@ -42,8 +42,8 @@ afterEach(async () => {
 
 async function startFixture(options: {
   behavior?: NonNullable<Parameters<typeof startSessionBackend>[0]>["behavior"];
-  projectPermissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
   readDenyPatterns?: string[];
+  allowAllSessionsA?: boolean;
   setup?: (context: {
     root: string;
     projectA: string;
@@ -67,7 +67,7 @@ async function startFixture(options: {
       id: "project-a",
       name: "Project A",
       directory: projectA,
-      ...(options.projectPermissions ? { permissions: options.projectPermissions } : {}),
+      ...(options.allowAllSessionsA ? { allowAllSessions: true } : {}),
       ...(options.readDenyPatterns ? { readDenyPatterns: options.readDenyPatterns } : {})
     },
     {

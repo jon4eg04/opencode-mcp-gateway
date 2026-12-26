@@ -19,38 +19,7 @@
       "id": "my-project",
       "name": "My Project",
       "directory": "REPLACE_WITH_ABSOLUTE_PROJECT_PATH",
-      "permissions": [
-        {
-          "action": "read",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "read",
-          "resource": "*.env",
-          "effect": "ask"
-        },
-        {
-          "action": "read",
-          "resource": "*.env.*",
-          "effect": "ask"
-        },
-        {
-          "action": "read",
-          "resource": "*.env.example",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "ask"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "ask"
-        }
-      ],
+      "allowAllSessions": false,
       "readDenyPatterns": [
         "secrets/**"
       ]

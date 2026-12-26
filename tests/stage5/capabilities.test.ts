@@ -2,7 +2,6 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/env.js";
-import { validateConfiguredPermissionRules } from "../../src/security/permissions.js";
 import { MAX_SERIALIZED_TOOL_RESULT_BYTES } from "../../src/mcp/results.js";
 import {
   BACKEND_PASSWORD,
@@ -51,7 +50,7 @@ afterAll(async () => {
 
 async function startFixture(options: {
   behavior?: NonNullable<Parameters<typeof startSessionBackend>[0]>["behavior"];
-  projectPermissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
+  allowAllSessionsA?: boolean;
   allowedSessionIdsA?: string[];
 } = {}): Promise<Fixture> {
   const root = await makeTempDir("stage5-caps-");
@@ -73,7 +72,7 @@ async function startFixture(options: {
       ...(options.allowedSessionIdsA
         ? { allowedSessionIds: options.allowedSessionIdsA }
         : {}),
-      ...(options.projectPermissions ? { permissions: options.projectPermissions } : {})
+      ...(options.allowAllSessionsA ? { allowAllSessions: true } : {})
     },
     { id: "project-b", name: "Project B", directory: projectB }
   ];
@@ -143,7 +142,7 @@ function assistantMessage(id: string, created: number, content: unknown[]): Back
 }
 
 describe("stage 5 models agents permissions and forms", () => {
-  it("discovers only safe allowlisted model and agent DTOs with availability and effective policy", async () => {
+  it("discovers only safe allowlisted model and agent DTOs with availability and no Gateway permission policy", async () => {
     const fixture = await startFixture();
     const capabilities = expectSuccess(
       await callTool(fixture.connection, "opencode_capabilities", { projectId: "project-a" })
@@ -193,9 +192,7 @@ describe("stage 5 models agents permissions and forms", () => {
         expect.objectContaining({ id: "title", available: false })
       ])
     );
-    expect(capabilities.permissionPolicy).toEqual({
-      rules: [{ action: "*", resource: "*", effect: "deny" }]
-    });
+    expect(capabilities).not.toHaveProperty("permissionPolicy");
     const serialized = JSON.stringify(capabilities);
     for (const secret of [
       "MODEL_SETTINGS_SENTINEL",
@@ -288,11 +285,12 @@ describe("stage 5 models agents permissions and forms", () => {
       agent: "plan",
       model: { providerID: "fixture-provider", id: "fixture-alt-model", variant: "fast" }
     });
+    expect(createRequest?.body).not.toHaveProperty("permissions");
     const backendSession = fixture.backend.sessions.find((session) => session.id === sessionId);
     expect(backendSession).toMatchObject({
       agent: "plan",
       model: { providerID: "fixture-provider", id: "fixture-alt-model", variant: "fast" },
-      permissions: [{ action: "*", resource: "*", effect: "deny" }]
+      permissions: [{ action: "*", resource: "*", effect: "ask" }]
     });
 
     const repeat = expectSuccess(
@@ -424,7 +422,7 @@ describe("stage 5 models agents permissions and forms", () => {
     expect(afterAgent.session.agent).toBe("plan");
     const backendSession = fixture.backend.sessions.find((session) => session.id === sessionId);
     expect(backendSession?.permissions).toEqual([
-      { action: "*", resource: "*", effect: "deny" }
+      { action: "*", resource: "*", effect: "ask" }
     ]);
 
     const beforeInvalid = switchRequests(fixture, "model").length + switchRequests(fixture, "agent").length;
@@ -532,7 +530,7 @@ describe("stage 5 models agents permissions and forms", () => {
     expect(switchRequests(fixture, "model")).toHaveLength(0);
     expect(switchRequests(fixture, "agent")).toHaveLength(0);
 
-    const readOnlyFixture = await startFixture({ projectPermissions: [] });
+    const readOnlyFixture = await startFixture();
     readOnlyFixture.backend.seedSession({
       id: "ses_readonly_deny",
       directory: readOnlyFixture.projectA,
@@ -665,34 +663,23 @@ describe("stage 5 models agents permissions and forms", () => {
     });
   });
 
-  it("enforces operator permission rules appended to deny-all and prevents MCP arguments from widening policy", async () => {
-    const fixture = await startFixture({
-      projectPermissions: [{ action: "edit", resource: "safe.txt", effect: "allow" }]
-    });
+  it("ignores MCP permission arguments, never sends permissions on create, and keeps native session policy intact", async () => {
+    const fixture = await startFixture();
     const capabilities = expectSuccess(
       await callTool(fixture.connection, "opencode_capabilities", { projectId: "project-a" })
     );
-    expect(capabilities.permissionPolicy.rules).toEqual([
-      { action: "*", resource: "*", effect: "deny" },
-      { action: "edit", resource: "safe.txt", effect: "allow" }
-    ]);
+    expect(capabilities).not.toHaveProperty("permissionPolicy");
     const sessionId = await createSession(fixture, "policy-custom", {
       permissions: [{ action: "*", resource: "*", effect: "allow" }]
     });
     const backendSession = fixture.backend.sessions.find((session) => session.id === sessionId);
     expect(backendSession?.permissions).toEqual([
-      { action: "*", resource: "*", effect: "deny" },
-      { action: "edit", resource: "safe.txt", effect: "allow" }
+      { action: "*", resource: "*", effect: "ask" }
     ]);
     const createRequest = fixture.backend.requests.find(
       (request) => request.method === "POST" && request.pathname === "/api/session"
     );
-    expect(createRequest?.body).toMatchObject({
-      permissions: [
-        { action: "*", resource: "*", effect: "deny" },
-        { action: "edit", resource: "safe.txt", effect: "allow" }
-      ]
-    });
+    expect(createRequest?.body).not.toHaveProperty("permissions");
     expectSuccess(
       await callTool(fixture.connection, "opencode_set_agent", {
         projectId: "project-a",
@@ -701,35 +688,34 @@ describe("stage 5 models agents permissions and forms", () => {
         permissions: [{ action: "*", resource: "*", effect: "allow" }]
       })
     );
-    const afterAgent = fixture.backend.sessions.find((session) => session.id === sessionId);
-    expect(afterAgent?.permissions).toEqual([
-      { action: "*", resource: "*", effect: "deny" },
-      { action: "edit", resource: "safe.txt", effect: "allow" }
+    expectSuccess(
+      await callTool(fixture.connection, "opencode_set_model", {
+        projectId: "project-a",
+        sessionId,
+        model: { providerID: "fixture-provider", id: "fixture-alt-model", variant: "fast" },
+        permissions: [{ action: "*", resource: "*", effect: "allow" }]
+      })
+    );
+    const afterSwitch = fixture.backend.sessions.find((session) => session.id === sessionId);
+    expect(afterSwitch?.permissions).toEqual([
+      { action: "*", resource: "*", effect: "ask" }
     ]);
-    // Existing session with the old default deny-only policy is not compatible.
     fixture.backend.seedSession({
       id: "ses_old_policy",
       directory: fixture.projectA,
       title: "Old policy",
+      metadata: { "opencode-mcp-gateway": { managed: true, version: 1 } },
       permissions: [{ action: "*", resource: "*", effect: "deny" }]
     });
-    expect(
-      (
-        await callTool(fixture.connection, "opencode_capabilities", { projectId: "project-a" })
-      ).result?.structuredContent?.permissionPolicy.rules
-    ).toEqual([
-      { action: "*", resource: "*", effect: "deny" },
-      { action: "edit", resource: "safe.txt", effect: "allow" }
-    ]);
-    expectToolError(
+    const accepted = expectSuccess(
       await callTool(fixture.connection, "opencode_send_message", {
         projectId: "project-a",
         sessionId: "ses_old_policy",
-        text: "Policy mismatch",
+        text: "Policy mismatch must not block authorized session",
         requestId: "policy-old-send"
-      }),
-      "SCOPE"
+      })
     );
+    expect(accepted.accepted).toBe(true);
   });
 
   it("lists only owned safe bounded permissions and forms and exposes no approval tools", async () => {
@@ -921,12 +907,12 @@ describe("stage 5 permission configuration", () => {
     vi.unstubAllEnvs();
   });
 
-  it("loads valid additional operator permission rules and rejects unsafe/ambiguous rules", async () => {
+  it("rejects legacy project permissions with migration guidance and accepts allowAllSessions", async () => {
     const root = await makeTempDir("stage5-config-");
     tempDirs.push(root);
     const projectDir = await makeProjectDir(root);
-    const configPath = join(root, "gateway.config.json");
-    await writeJson(configPath, {
+    const legacyPath = join(root, "legacy.config.json");
+    await writeJson(legacyPath, {
       ...validConfigObject({ projectDir }),
       projects: [
         {
@@ -937,12 +923,26 @@ describe("stage 5 permission configuration", () => {
         }
       ]
     });
-    const loaded = loadConfig(["--config", configPath]) as any;
-    expect(loaded.projects[0].permissions).toEqual([
-      { action: "edit", resource: "safe.txt", effect: "allow" }
-    ]);
+    expect(() => loadConfig(["--config", legacyPath])).toThrow(
+      /migrate-permissions|legacy|remove.*permissions/i
+    );
 
-    const invalidPath = join(root, "invalid-wildcard-allow.json");
+    const allowAllPath = join(root, "allow-all.config.json");
+    await writeJson(allowAllPath, {
+      ...validConfigObject({ projectDir }),
+      projects: [
+        {
+          id: "project-a",
+          name: "Project A",
+          directory: projectDir,
+          allowAllSessions: true
+        }
+      ]
+    });
+    const loaded = loadConfig(["--config", allowAllPath]) as any;
+    expect(loaded.projects[0].allowAllSessions).toBe(true);
+
+    const invalidPath = join(root, "invalid-allow-all.config.json");
     await writeJson(invalidPath, {
       ...validConfigObject({ projectDir }),
       projects: [
@@ -950,23 +950,10 @@ describe("stage 5 permission configuration", () => {
           id: "project-a",
           name: "Project A",
           directory: projectDir,
-          permissions: [{ action: "*", resource: "*", effect: "allow" }]
+          allowAllSessions: "yes"
         }
       ]
     });
-    expect(() => loadConfig(["--config", invalidPath])).toThrow(
-      /permission|config|invalid|allow/i
-    );
-
-    for (const invalidRules of [
-      [{ action: "*", resource: "*", effect: "allow" }],
-      [{ action: "", resource: "*", effect: "deny" }],
-      [{ action: "*", resource: "*", effect: "admin" }],
-      "not-an-array"
-    ]) {
-      expect(() => validateConfiguredPermissionRules(invalidRules)).toThrow(
-        /permission|config|invalid|allow/i
-      );
-    }
+    expect(() => loadConfig(["--config", invalidPath])).toThrow(/allowAllSessions|boolean|invalid/i);
   }, 45_000);
 });

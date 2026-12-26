@@ -892,7 +892,7 @@ describe("stage 4 async message delivery and status", () => {
     expect(interruptRequests(fixture)).toHaveLength(beforeForeign + 1);
   });
 
-  it("enforces restrictive permission policy and explicit owner allowlist for existing sessions", async () => {
+  it("inherits native permissions and enforces explicit owner allowlist for existing sessions", async () => {
     const fixture = await startFixture({
       seed: (backend, dirs) => {
         backend.seedSession({
@@ -908,21 +908,20 @@ describe("stage 4 async message delivery and status", () => {
           permissions: [{ action: "*", resource: "*", effect: "deny" }]
         });
         backend.seedSession({
-          id: "ses_existing_incompatible",
+          id: "ses_existing_native_policy",
           directory: dirs.projectA,
-          title: "Existing incompatible policy"
+          title: "Existing native policy",
+          permissions: [{ action: "edit", resource: "*", effect: "allow" }]
         });
       },
-      allowedSessionIdsA: ["ses_existing_allowed", "ses_existing_incompatible"]
+      allowedSessionIdsA: ["ses_existing_allowed", "ses_existing_native_policy"]
     });
 
     const managedSession = await createSession(fixture, "project-a", "req-policy-managed");
     const createRequest = fixture.backend.requests.find(
       (request) => request.method === "POST" && request.pathname === "/api/session"
     );
-    expect(createRequest?.body).toMatchObject({
-      permissions: [{ action: "*", resource: "*", effect: "deny" }]
-    });
+    expect(createRequest?.body).not.toHaveProperty("permissions");
     expect(createRequest?.body).toHaveProperty("metadata");
     const managedSend = expectSuccess(
       await sendMessage(
@@ -948,23 +947,22 @@ describe("stage 4 async message delivery and status", () => {
     );
     expect(promptRequests(fixture)).toHaveLength(beforeNotAllowed);
 
-    const incompatiblePolicy = expectToolError(
+    const nativePolicySession = expectSuccess(
       await sendMessage(
         fixture.connection,
         "project-a",
-        "ses_existing_incompatible",
-        "Incompatible policy task",
+        "ses_existing_native_policy",
+        "Allowed with unrelated native policy",
         "req-policy-send-3"
-      ),
-      "SCOPE"
+      )
     );
-    expect(JSON.stringify(incompatiblePolicy)).not.toContain("Existing incompatible");
-    expect(promptRequests(fixture)).toHaveLength(beforeNotAllowed);
+    expect(nativePolicySession.accepted).toBe(true);
+    expect(promptRequests(fixture)).toHaveLength(beforeNotAllowed + 1);
     const existingSession = fixture.backend.sessions.find(
-      (session) => session.id === "ses_existing_incompatible"
+      (session) => session.id === "ses_existing_native_policy"
     );
     expect(existingSession?.permissions).toEqual([
-      { action: "*", resource: "*", effect: "ask" }
+      { action: "edit", resource: "*", effect: "allow" }
     ]);
 
     const allowedSend = expectSuccess(
@@ -977,7 +975,7 @@ describe("stage 4 async message delivery and status", () => {
       )
     );
     expect(allowedSend.accepted).toBe(true);
-    expect(promptRequests(fixture)).toHaveLength(beforeNotAllowed + 1);
+    expect(promptRequests(fixture)).toHaveLength(beforeNotAllowed + 2);
   });
 
   it("reconciles ambiguous prompt mutations through native message/inbox IDs without retrying POST", async () => {

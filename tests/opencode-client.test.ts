@@ -18,7 +18,7 @@ type ClientErrorShape = {
 type TestClient = OpencodeClient & {
   getInfo: () => Promise<{ version: string; capabilities: { persistentPty: boolean | null } | null }>;
   request: <T>(options: {
-    method?: "GET" | "POST" | "DELETE";
+    method?: "GET" | "POST" | "DELETE" | "PATCH";
     path: string;
     query?: Record<string, string | number | boolean | undefined>;
     location?: string;
@@ -45,6 +45,10 @@ type SessionClient = TestClient & {
     metadata?: Record<string, unknown>;
   }) => Promise<Record<string, unknown>>;
   getSession: (sessionId: string) => Promise<Record<string, unknown>>;
+  updateSessionPermissions: (
+    sessionId: string,
+    permissions: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
+  ) => Promise<void>;
   listLocationSwitchedEvents: (
     sessionId: string,
     options?: { limit?: number; cursor?: string }
@@ -733,6 +737,30 @@ describe("OpenCode v2 typed client", () => {
     expect(messageUrl.pathname).toBe("/api/session/ses_fixture_created/message");
     expect(messageUrl.searchParams.get("type")).toBe("location-switched");
     expect(messageUrl.searchParams.get("limit")).toBe("50");
+  });
+
+  it("updates native session permissions only through the explicit PATCH contract", async () => {
+    const calls: Array<{ url: URL; init: RequestInit }> = [];
+    const fetchWithPatch: typeof fetch = async (input, init = {}) => {
+      calls.push({ url: new URL(String(input)), init });
+      return new Response(null, { status: 204 });
+    };
+    const client = new OpencodeClient({
+      baseUrl: "http://127.0.0.1:4096/",
+      username: "u",
+      password: "p",
+      fetchImpl: fetchWithPatch
+    }) as unknown as TestClient & {
+      updateSessionPermissions: (
+        sessionId: string,
+        permissions: unknown[]
+      ) => Promise<void>;
+    };
+    await client.updateSessionPermissions("ses_fixture_created", []);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url.pathname).toBe("/api/session/ses_fixture_created");
+    expect((calls[0]!.init.method ?? "").toUpperCase()).toBe("PATCH");
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ permissions: [] });
   });
 
   it("validates session response envelopes and raw upstream payloads strictly", async () => {

@@ -67,7 +67,7 @@ export type OpencodeClientOptions = {
 export type OpencodeQueryValue = string | number | boolean | undefined;
 
 export type OpencodeRequestOptions<T> = {
-  method?: "GET" | "POST" | "DELETE";
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
   path: string;
   query?: Record<string, OpencodeQueryValue>;
   location?: string;
@@ -124,6 +124,7 @@ const permissionRuleSchema = z
     effect: z.enum(["allow", "deny", "ask"])
   })
   .strict();
+export type OpencodePermissionRule = z.infer<typeof permissionRuleSchema>;
 const fileDiffSchema = z
   .object({
     file: z.string(),
@@ -636,7 +637,6 @@ export type OpencodeCreateSessionInput = {
   metadata?: Record<string, unknown>;
   agent?: string;
   model?: { providerID: string; id: string; variant?: string };
-  permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>;
 };
 
 export type OpencodeLocationSwitchListResult = {
@@ -760,7 +760,7 @@ export class OpencodeClient {
   async request<T>(options: OpencodeRequestOptions<T>): Promise<T> {
     validatePath(options.path);
     const method = options.method ?? "GET";
-    if (!["GET", "POST", "DELETE"].includes(method)) {
+    if (!["GET", "POST", "PATCH", "DELETE"].includes(method)) {
       throw clientError("VALIDATION", "Unsupported OpenCode request method");
     }
 
@@ -938,8 +938,7 @@ export class OpencodeClient {
             }
           }
         : {}),
-      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
-      ...(input.permissions !== undefined ? { permissions: input.permissions } : {})
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {})
     };
     const result = await this.request({
       method: "POST",
@@ -950,6 +949,20 @@ export class OpencodeClient {
       decode: (value) => sessionEnvelopeSchema.parse(value)
     });
     return result.data;
+  }
+
+  async updateSessionPermissions(
+    sessionId: string,
+    permissions: OpencodePermissionRule[],
+    context: OpencodeCallContext = {}
+  ): Promise<void> {
+    await this.request({
+      method: "PATCH",
+      path: `/api/session/${encodeURIComponent(sessionId)}`,
+      body: { permissions },
+      expectStatus: 204,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {})
+    });
   }
 
   async getSession(

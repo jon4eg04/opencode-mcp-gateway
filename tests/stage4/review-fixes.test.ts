@@ -599,9 +599,10 @@ describe("stage 4 review fixes", () => {
         expect(capability.scope).toMatch(/mcp/i);
       }
     }
-    expect(JSON.stringify(health.limitations)).toMatch(/allowedSessionIds|deny-all/i);
+    expect(JSON.stringify(health.limitations)).toMatch(/allowedSessionIds|allowAllSessions/i);
     expect(JSON.stringify(health.limitations)).toMatch(/Desktop|another process|process/i);
     expect(JSON.stringify(health.limitations)).toMatch(/Allow Once|permission/i);
+    expect(JSON.stringify(health.limitations)).toMatch(/not an OS sandbox|OS sandbox|same user/i);
     expect(JSON.stringify(health.verification)).toMatch(/auth0_oauth_external_https/i);
     expect(JSON.stringify(health.verification)).toMatch(/ciOnly|ubuntu/i);
     expect(JSON.stringify(health.verification)).not.toMatch(/liveUbuntu|ubuntuLive/i);
@@ -611,8 +612,8 @@ describe("stage 4 review fixes", () => {
 
     const listed = await fixture.connection.client.listTools();
     const byName = new Map(listed.tools.map((tool) => [tool.name, tool]));
-    expect(String(byName.get("opencode_send_message")?.description)).toMatch(/allowedSessionIds|policy/i);
-    expect(String(byName.get("opencode_abort")?.description)).toMatch(/allowedSessionIds|authorization|control/i);
+    expect(String(byName.get("opencode_send_message")?.description)).toMatch(/allowedSessionIds|allowAllSessions/i);
+    expect(String(byName.get("opencode_abort")?.description)).toMatch(/allowedSessionIds|allowAllSessions|authorization|control/i);
     expect(String(byName.get("opencode_abort")?.description)).toMatch(/write lock|guard|process/i);
     expect(String(byName.get("opencode_get_messages")?.description)).toMatch(/redact|limit/i);
   });
