@@ -189,12 +189,14 @@ export function validateReadDenyPatterns(input: unknown): string[] | undefined {
 
 function globToRegExp(pattern: string): RegExp {
   let source = "^";
-  for (let index = 0; index < pattern.length; index += 1) {
-    const char = pattern[index]!;
+  const matchesDirectoryTree = pattern.endsWith("/**");
+  const effective = matchesDirectoryTree ? pattern.slice(0, -3) : pattern;
+  for (let index = 0; index < effective.length; index += 1) {
+    const char = effective[index]!;
     if (char === "*") {
-      if (pattern[index + 1] === "*") {
+      if (effective[index + 1] === "*") {
         index += 1;
-        if (pattern[index + 1] === "/") {
+        if (effective[index + 1] === "/") {
           index += 1;
           source += "(?:.*/)?";
         } else {
@@ -211,6 +213,7 @@ function globToRegExp(pattern: string): RegExp {
       source += char;
     }
   }
+  if (matchesDirectoryTree) source += "(?:/.*)?";
   source += "$";
   return new RegExp(source, "i");
 }

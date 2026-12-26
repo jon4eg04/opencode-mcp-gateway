@@ -58,8 +58,12 @@ describe("stage 7 canonical sensitive path policy", () => {
       aliasFile: registry.resolveRelativePathDetailed("project-a", "alias/file.txt"),
       sshConfig: registry.resolveRelativePathDetailed("project-a", "ssh-link/config"),
       safeFile: registry.resolveRelativePathDetailed("project-a", "safe/file.txt"),
-      vaultData: registry.resolveRelativePathDetailed("project-a", "vault/data.txt")
+      vaultData: registry.resolveRelativePathDetailed("project-a", "vault/data.txt"),
+      vaultDir: registry.resolveRelativePathDetailed("project-a", "vault"),
+      publicLink: registry.resolveRelativePathDetailed("project-a", "public")
     };
+    expect(observed.vaultDir.blockedByPolicy).toBe(true);
+    expect(observed.publicLink.blockedByPolicy).toBe(true);
     expect(observed.publicData.blockedByPolicy).toBe(true);
     expect(observed.publicData.canonical).toContain("vault");
     expect(observed.aliasFile.blockedByPolicy).toBe(true);

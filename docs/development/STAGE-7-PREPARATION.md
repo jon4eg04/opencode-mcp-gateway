@@ -7,7 +7,7 @@
 ### 1.1. Canonical/intermediate sensitive paths
 
 - `ProjectRegistry.resolveRelativePathDetailed()` (`src/security/projects.ts`) разворачивает symlink/junction цепочки вручную с лимитом переходов и возвращает `{ canonical, normalized, canonicalRelative, blockedByPolicy }`.
-- Политика чтения (default deny + `projects[].readDenyPatterns`) проверяется для исходного относительного пути, конечного canonical relative path и каждого промежуточного canonical-компонента. Ссылка на чувствительный каталог/файл или проход через чувствительный промежуточный компонент блокируется как политика, даже если итоговая цель выглядит безопасной.
+- Политика чтения (default deny + `projects[].readDenyPatterns`) проверяется для исходного относительного пути, конечного canonical relative path и каждого промежуточного canonical-компонента. Directory-паттерн вида `dir/**` также блокирует сам каталог `dir`, поэтому ссылка на запрещённый каталог не обходит политику. Ссылка на чувствительный каталог/файл или проход через чувствительный промежуточный компонент блокируется как политика, даже если итоговая цель выглядит безопасной.
 - `resolveRelativePathDetailed` / `resolveRelativePath` единообразно применяются в `opencode_read_file`, `opencode_find_files`, `opencode_get_diff` и `opencode_vcs_status` (`src/sessions/accessor.ts`, `src/workspace/find.ts`). Для diff и VCS при canonical policy блокировке увеличивается `omitted.sensitive`, а не `unsafe`.
 - Регрессии: `tests/stage7/canonical-policy.test.ts` (канонический путь, промежуточный link, link на `.ssh`, custom `readDenyPatterns`, одинаковое поведение read/find/diff/vcs без backend чтения запрещённых файлов).
 
