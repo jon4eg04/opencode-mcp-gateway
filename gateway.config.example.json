@@ -46,7 +46,7 @@
           "effect": "ask"
         },
         {
-          "action": "bash",
+          "action": "shell",
           "resource": "*",
           "effect": "ask"
         }

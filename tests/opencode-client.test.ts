@@ -604,6 +604,50 @@ describe("OpenCode v2 typed client", () => {
     expect(invalidError.message).not.toContain("FIELD_SENTINEL");
   });
 
+  it("allows a finite history-only response cap above the unchanged global cap", async () => {
+    type HistoryClient = TestClient & {
+      listMessages: (
+        sessionId: string,
+        options?: { limit?: number; order?: "asc" | "desc"; type?: string }
+      ) => Promise<{ messages: unknown[] }>;
+    };
+    const messages = loadFixture<{ data: Array<Record<string, unknown>> }>(
+      "responses/message-list.json"
+    ).data;
+    const assistant = messages.find((message) => message.type === "assistant")!;
+    const envelope = (textLength: number) => ({
+      data: [
+        {
+          ...assistant,
+          content: [{ type: "text", text: "H".repeat(textLength) }]
+        }
+      ],
+      cursor: { previous: null, next: null }
+    });
+
+    const validHistory = makeClient(async () =>
+      jsonResponse(envelope(300 * 1024))
+    );
+    await expect(
+      (validHistory.client as unknown as HistoryClient).listMessages("ses_fixture", {
+        limit: 1,
+        order: "desc"
+      })
+    ).resolves.toMatchObject({ messages: [{ type: "assistant" }] });
+
+    const oversizedHistory = makeClient(async () =>
+      jsonResponse(envelope(520 * 1024))
+    );
+    const error = await rejectionOf(
+      (oversizedHistory.client as unknown as HistoryClient).listMessages(
+        "ses_fixture",
+        { limit: 1, order: "desc" }
+      )
+    );
+    expect(error.code).toBe("PROTOCOL");
+    expect(error.message).toMatch(/size limit/i);
+  });
+
   it("implements exact OpenCode v2.6.7 session list/create/get routes and schemas", async () => {
     const session = loadFixture<{ data: Record<string, unknown> }>("responses/session.json").data;
     const listFixture = loadFixture<{

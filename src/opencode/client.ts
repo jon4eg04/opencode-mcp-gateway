@@ -21,6 +21,11 @@ const DEFAULT_MAX_RESPONSE_BYTES = 128 * 1024;
 // limits bounded and do not raise the global per-request limit.
 export const MAX_MODEL_CATALOG_RESPONSE_BYTES = 1024 * 1024;
 export const MAX_AGENT_CATALOG_RESPONSE_BYTES = 256 * 1024;
+// A message page carries up to 50 full native records (including tool output),
+// which routinely exceeds the global 128 KiB cap before adaptive pagination can
+// help. Keep this endpoint-specific, finite, and far below unbounded history;
+// the global limit for all other endpoints remains unchanged.
+export const MAX_HISTORY_RESPONSE_BYTES = 512 * 1024;
 
 export type OpencodeClientErrorCode =
   | "VALIDATION"
@@ -1062,6 +1067,7 @@ export class OpencodeClient {
       path: `/api/session/${encodeURIComponent(sessionId)}/message`,
       query,
       expectStatus: 200,
+      maxResponseBytes: MAX_HISTORY_RESPONSE_BYTES,
       ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => messagesEnvelopeSchema.parse(value)
     });

@@ -130,7 +130,7 @@ describe("stage 5 residual stage-4 constraints", () => {
           id: "tool_huge",
           name: "shell",
           executed: true,
-          state: { status: "completed", input: "X".repeat(140 * 1024) },
+          state: { status: "completed", input: "X".repeat(600 * 1024) },
           time: { created: 1_700_000_000_000 }
         }
       ])
@@ -176,7 +176,7 @@ describe("stage 5 residual stage-4 constraints", () => {
     fixture.backend.seedHistoryMessage(
       sessionId,
       assistantMessage("msg_old_huge", 1_700_000_050_000, [
-        { type: "text", text: "H".repeat(140 * 1024) }
+        { type: "text", text: "H".repeat(600 * 1024) }
       ])
     );
     for (let index = 0; index < 5; index += 1) {

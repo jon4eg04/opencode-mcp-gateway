@@ -125,6 +125,7 @@ type Behavior = {
     absolutePath: string,
     location: string
   ) => void | Promise<void>;
+  messageOrder?: "timestamp" | "insertion";
 };
 
 export type SessionBackendOptions = {
@@ -898,6 +899,9 @@ export async function startSessionBackend(
         .map((message, index) => ({ message, index }))
         .filter((entry) => !state.type || entry.message.type === state.type);
       indexed.sort((a, b) => {
+        if (behavior.messageOrder === "insertion") {
+          return state.order === "asc" ? a.index - b.index : b.index - a.index;
+        }
         const createdDiff =
           state.order === "asc"
             ? a.message.time.created - b.message.time.created

@@ -55,6 +55,9 @@ const DEFAULT_MAX_OPERATION_REQUESTS = 96;
 const MAX_STATUS_WAIT_MS = 5_000;
 const MAX_STATUS_POLLS = 8;
 const STATUS_POLL_MIN_SPACING_MS = 25;
+const STATUS_RECENT_MESSAGE_LIMITS = [50, 10] as const;
+const UNCERTAIN_TURN_MESSAGE_LIMITS = [20, 5, 1] as const;
+const LARGE_HISTORY_CORRELATION_LIMITATION = "large_history_bounded_correlation";
 const MAX_TOTAL_VISIBLE_BYTES = 32 * 1024;
 const MAX_SINGLE_MESSAGE_BYTES = 32 * 1024;
 
@@ -444,6 +447,24 @@ type OperationContext = {
 
 type StatusSnapshot = Omit<GetSessionStatusResult, "polling">;
 
+type MessagePageRead =
+  | {
+      ok: true;
+      messages: OpencodeMessage[];
+      cursor: { previous: string | null; next: string | null };
+    }
+  | { ok: false };
+
+type RecentMessageRead =
+  | {
+      ok: true;
+      limit: number;
+      degraded: boolean;
+      messages: OpencodeMessage[];
+      cursor: { previous: string | null; next: string | null };
+    }
+  | { ok: false };
+
 type NativeMessageLookup =
   | { found: false }
   | {
@@ -574,6 +595,14 @@ function readIdleOutcome(
   return outcome === "succeeded" || outcome === "failed" || outcome === "interrupted"
     ? outcome
     : null;
+}
+
+function isResponseTooLargeError(error: unknown): boolean {
+  return (
+    error instanceof ToolError &&
+    error.code === "PROTOCOL" &&
+    error.message === OPENCODE_RESPONSE_TOO_LARGE_MESSAGE
+  );
 }
 
 function parseContentRangeHeader(
@@ -2456,37 +2485,81 @@ export class SessionAccessor {
     };
   }
 
+  private async tryListMessages(
+    sessionId: string,
+    options: {
+      limit?: number;
+      order?: "asc" | "desc";
+      cursor?: string;
+      type?: string;
+    },
+    operation: OperationContext
+  ): Promise<MessagePageRead> {
+    try {
+      const page = await this.backend(operation, (deadlineAt) =>
+        this.client.listMessages(sessionId, options, { deadlineAt })
+      );
+      return { ok: true, messages: page.messages, cursor: page.cursor };
+    } catch (error) {
+      if (isResponseTooLargeError(error)) return { ok: false };
+      throw error;
+    }
+  }
+
+  private async listRecentMessagesAdaptive(
+    sessionId: string,
+    limits: readonly number[],
+    operation: OperationContext
+  ): Promise<RecentMessageRead> {
+    let degraded = false;
+    for (const limit of limits) {
+      const page = await this.tryListMessages(
+        sessionId,
+        { limit, order: "desc" },
+        operation
+      );
+      if (page.ok) {
+        return {
+          ok: true,
+          limit,
+          degraded,
+          messages: page.messages,
+          cursor: page.cursor
+        };
+      }
+      degraded = true;
+    }
+    return { ok: false };
+  }
+
   private async hasUncertainTurn(
     sessionId: string,
     operation: OperationContext
   ): Promise<boolean> {
-    let page;
-    try {
-      page = await this.backend(operation, (deadlineAt) =>
-        this.client.listMessages(sessionId, { limit: 20, order: "desc" }, { deadlineAt })
+    const recent = await this.listRecentMessagesAdaptive(
+      sessionId,
+      UNCERTAIN_TURN_MESSAGE_LIMITS,
+      operation
+    );
+    if (!recent.ok) {
+      throw new ToolError(
+        "BUSY",
+        "Session history exceeds the safe response limit; cannot verify idle state",
+        false
       );
-    } catch (error) {
-      if (
-        error instanceof ToolError &&
-        error.code === "PROTOCOL" &&
-        error.message === OPENCODE_RESPONSE_TOO_LARGE_MESSAGE
-      ) {
-        throw new ToolError(
-          "BUSY",
-          "Session history exceeds the safe response limit; cannot verify idle state",
-          false
-        );
-      }
-      throw error;
     }
     const partialHistory =
-      page.cursor.next !== null && page.messages.length >= 20;
-    const ordered = [...page.messages].reverse();
+      recent.cursor.next !== null && recent.messages.length >= recent.limit;
+    const ordered = [...recent.messages].reverse();
     let latestUserIndex = -1;
     for (let index = 0; index < ordered.length; index += 1) {
       if (ordered[index]?.type === "user") latestUserIndex = index;
     }
-    if (latestUserIndex < 0) return partialHistory;
+    if (latestUserIndex < 0) {
+      const newest = ordered[ordered.length - 1];
+      if (newest?.type === "idle") return false;
+      return partialHistory;
+    }
     return !ordered
       .slice(latestUserIndex + 1)
       .some((message) => readIdleOutcome(message) !== null);
@@ -2540,104 +2613,209 @@ export class SessionAccessor {
       limitation,
       evidence: { ...baseEvidence, ...evidence }
     });
-    let messagePage;
-    try {
-      messagePage = await this.backend(operation, (deadlineAt) =>
-        this.client.listMessages(sessionId, { limit: 50, order: "desc" }, { deadlineAt })
-      );
-    } catch (error) {
-      if (
-        error instanceof ToolError &&
-        error.code === "PROTOCOL" &&
-        error.message === OPENCODE_RESPONSE_TOO_LARGE_MESSAGE
-      ) {
-        return snapshot("unknown", "limited", {}, "history_response_too_large");
-      }
-      throw error;
-    }
-    const ordered = [...messagePage.messages].reverse();
-    const partialHistory =
-      messagePage.cursor.next !== null && messagePage.messages.length >= 50;
-    const turnFor = (
-      user: OpencodeMessage,
-      userIndex: number
-    ): {
-      idle?: OpencodeMessage;
-      assistant?: OpencodeMessage;
-      hasNewerUser: boolean;
-    } => {
-      let assistant: OpencodeMessage | undefined;
-      for (let cursor = userIndex + 1; cursor < ordered.length; cursor += 1) {
-        const message = ordered[cursor]!;
-        if (message.type === "user") {
-          return { assistant, hasNewerUser: true };
-        }
-        if (message.type === "assistant" && !assistant) assistant = message;
-        if (readIdleOutcome(message) !== null) {
-          return { idle: message, assistant, hasNewerUser: false };
-        }
-      }
-      return { assistant, hasNewerUser: false };
-    };
-    const terminalFromTurn = (turn: {
-      idle?: OpencodeMessage;
-      assistant?: OpencodeMessage;
-    }): StatusSnapshot | null => {
-      const outcome = readIdleOutcome(turn.idle);
-      if (!outcome || !turn.idle) return null;
-      return snapshot(outcome, "idle_marker", {
-        assistantMessageId: turn.assistant?.id ?? null,
-        idleMessageId: turn.idle.id,
-        outcome
-      });
-    };
 
-    if (targetMessageId) {
-      if (inbox.some((item) => item.id === targetMessageId)) {
-        return snapshot("queued", "inbox");
-      }
-      let targetIndex = -1;
-      for (let index = 0; index < ordered.length; index += 1) {
-        const message = ordered[index]!;
-        if (message.id === targetMessageId && message.type === "user") {
-          targetIndex = index;
-          break;
-        }
-      }
-      if (targetIndex < 0) {
-        return snapshot("unknown", partialHistory ? "messages" : "unknown");
-      }
-      const target = ordered[targetIndex]!;
-      const turn = turnFor(target, targetIndex);
-      const terminal = terminalFromTurn(turn);
-      if (terminal) return terminal;
-      if (turn.hasNewerUser) return snapshot("unknown", "messages");
-      if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
-      if (ownedForms.length > 0) return snapshot("needs_input", "form");
-      if (active) return snapshot("running", "active");
-      return snapshot("unknown", "messages");
+    if (targetMessageId && inbox.some((item) => item.id === targetMessageId)) {
+      return snapshot("queued", "inbox");
     }
-
-    let latestUserIndex = -1;
-    for (let index = 0; index < ordered.length; index += 1) {
-      if (ordered[index]?.type === "user") latestUserIndex = index;
-    }
-    if (latestUserIndex < 0) {
-      if (partialHistory) return snapshot("unknown", "messages");
+    if (!targetMessageId) {
       if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
       if (ownedForms.length > 0) return snapshot("needs_input", "form");
       if (active) return snapshot("running", "active");
       if (inbox.length > 0) return snapshot("queued", "inbox");
-      return snapshot("idle", "session");
     }
-    if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
-    if (ownedForms.length > 0) return snapshot("needs_input", "form");
-    if (active) return snapshot("running", "active");
-    if (inbox.length > 0) return snapshot("queued", "inbox");
-    const latest = ordered[latestUserIndex]!;
-    const terminal = terminalFromTurn(turnFor(latest, latestUserIndex));
-    if (terminal) return terminal;
-    return snapshot("unknown", "messages");
+
+    const recent = await this.listRecentMessagesAdaptive(
+      sessionId,
+      STATUS_RECENT_MESSAGE_LIMITS,
+      operation
+    );
+    if (recent.ok) {
+      const ordered = [...recent.messages].reverse();
+      const partialHistory =
+        recent.cursor.next !== null && recent.messages.length >= recent.limit;
+      const turnFor = (
+        userIndex: number
+      ): {
+        idle?: OpencodeMessage;
+        assistant?: OpencodeMessage;
+        hasNewerUser: boolean;
+      } => {
+        let assistant: OpencodeMessage | undefined;
+        for (let cursor = userIndex + 1; cursor < ordered.length; cursor += 1) {
+          const message = ordered[cursor]!;
+          if (message.type === "user") {
+            return { assistant, hasNewerUser: true };
+          }
+          if (message.type === "assistant" && !assistant) assistant = message;
+          if (readIdleOutcome(message) !== null) {
+            return { idle: message, assistant, hasNewerUser: false };
+          }
+        }
+        return { assistant, hasNewerUser: false };
+      };
+      const terminalFromTurn = (turn: {
+        idle?: OpencodeMessage;
+        assistant?: OpencodeMessage;
+      }): StatusSnapshot | null => {
+        const outcome = readIdleOutcome(turn.idle);
+        if (!outcome || !turn.idle) return null;
+        return snapshot(outcome, "idle_marker", {
+          assistantMessageId: turn.assistant?.id ?? null,
+          idleMessageId: turn.idle.id,
+          outcome
+        });
+      };
+
+      if (targetMessageId) {
+        let targetIndex = -1;
+        for (let index = 0; index < ordered.length; index += 1) {
+          const message = ordered[index]!;
+          if (message.id === targetMessageId && message.type === "user") {
+            targetIndex = index;
+            break;
+          }
+        }
+        if (targetIndex >= 0) {
+          const turn = turnFor(targetIndex);
+          const terminal = terminalFromTurn(turn);
+          if (terminal) return terminal;
+          if (turn.hasNewerUser) return snapshot("unknown", "messages");
+          if (ownedPermissions.length > 0) {
+            return snapshot("waiting_permission", "permission");
+          }
+          if (ownedForms.length > 0) return snapshot("needs_input", "form");
+          if (active) return snapshot("running", "active");
+          return snapshot("unknown", "messages");
+        }
+        if (!recent.degraded) {
+          return snapshot("unknown", partialHistory ? "messages" : "unknown");
+        }
+      } else {
+        let latestUserIndex = -1;
+        for (let index = 0; index < ordered.length; index += 1) {
+          if (ordered[index]?.type === "user") latestUserIndex = index;
+        }
+        if (latestUserIndex >= 0) {
+          const terminal = terminalFromTurn(turnFor(latestUserIndex));
+          if (terminal) return terminal;
+          return snapshot("unknown", "messages");
+        }
+        if (!recent.degraded) {
+          if (partialHistory) return snapshot("unknown", "messages");
+          return snapshot("idle", "session");
+        }
+      }
+    }
+
+    // When a full combined page cannot fit, only use the native newest-message
+    // order as an anchor. Type-filtered pages are used only to identify the
+    // latest user; they are never timestamp-sorted or merged with other types.
+    const newestRead = await this.tryListMessages(
+      sessionId,
+      { limit: 1, order: "desc" },
+      operation
+    );
+    const newest = newestRead.ok ? newestRead.messages[0] : undefined;
+    let latestUser: OpencodeMessage | null =
+      newest?.type === "user" ? newest : null;
+    if (newest?.type !== "user") {
+      const latestUserRead = await this.tryListMessages(
+        sessionId,
+        { limit: 1, order: "desc", type: "user" },
+        operation
+      );
+      latestUser = latestUserRead.ok
+        ? latestUserRead.messages.find((message) => message.type === "user") ?? null
+        : null;
+    }
+
+    // Separate reads can straddle a new native message. Re-read the native
+    // head (or the latest user when the head itself was too large) and require
+    // identical evidence before attributing anything to the earlier snapshot.
+    let stable: boolean;
+    if (newest?.type === "user") {
+      stable = true;
+    } else if (newest) {
+      const recheckedHeadRead = await this.tryListMessages(
+        sessionId,
+        { limit: 1, order: "desc" },
+        operation
+      );
+      const recheckedHead = recheckedHeadRead.ok
+        ? recheckedHeadRead.messages[0]
+        : undefined;
+      stable = Boolean(
+        recheckedHead &&
+          recheckedHead.id === newest.id &&
+          recheckedHead.type === newest.type &&
+          readIdleOutcome(recheckedHead) === readIdleOutcome(newest)
+      );
+    } else if (latestUser) {
+      const recheckedUserRead = await this.tryListMessages(
+        sessionId,
+        { limit: 1, order: "desc", type: "user" },
+        operation
+      );
+      const recheckedUser = recheckedUserRead.ok
+        ? recheckedUserRead.messages.find((message) => message.type === "user") ?? null
+        : null;
+      stable = Boolean(recheckedUser && recheckedUser.id === latestUser.id);
+      if (stable) latestUser = recheckedUser;
+    } else {
+      stable = false;
+    }
+    if (!stable) {
+      return snapshot("unknown", "limited", {}, "history_response_too_large");
+    }
+
+    const newestOutcome = readIdleOutcome(newest);
+    if (newest?.type === "idle" && newestOutcome) {
+      const evidence = {
+        assistantMessageId: null,
+        idleMessageId: newest.id,
+        outcome: newestOutcome
+      };
+      if (targetMessageId) {
+        if (latestUser?.id === targetMessageId) {
+          return snapshot(
+            newestOutcome,
+            "idle_marker",
+            evidence,
+            LARGE_HISTORY_CORRELATION_LIMITATION
+          );
+        }
+        return snapshot("unknown", "limited", {}, "history_response_too_large");
+      }
+      if (latestUser) {
+        return snapshot(
+          newestOutcome,
+          "idle_marker",
+          evidence,
+          LARGE_HISTORY_CORRELATION_LIMITATION
+        );
+      }
+      return snapshot("unknown", "limited", {}, "history_response_too_large");
+    }
+    if (newest?.type === "user") {
+      if (targetMessageId) {
+        if (newest.id === targetMessageId) {
+          if (ownedPermissions.length > 0) {
+            return snapshot("waiting_permission", "permission");
+          }
+          if (ownedForms.length > 0) return snapshot("needs_input", "form");
+          if (active) return snapshot("running", "active");
+          return snapshot("unknown", "messages");
+        }
+        return snapshot("unknown", "limited", {}, "history_response_too_large");
+      }
+      return snapshot("unknown", "messages");
+    }
+    if (targetMessageId && latestUser?.id === targetMessageId) {
+      if (ownedPermissions.length > 0) return snapshot("waiting_permission", "permission");
+      if (ownedForms.length > 0) return snapshot("needs_input", "form");
+      if (active) return snapshot("running", "active");
+    }
+    return snapshot("unknown", "limited", {}, "history_response_too_large");
   }
 
   private redactVisibleText(text: string): string {

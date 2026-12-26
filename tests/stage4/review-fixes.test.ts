@@ -624,7 +624,7 @@ describe("stage 4 review fixes", () => {
       fixture.backend.seedHistoryMessage(
         adaptiveSession,
         assistantMessage(`msg_long_${index}`, 1_700_000_000_000 + index * 1000, [
-          { type: "text", text: String.fromCharCode(65 + (index % 26)).repeat(8000) }
+          { type: "text", text: String.fromCharCode(65 + (index % 26)).repeat(32 * 1024) }
         ])
       );
     }
@@ -661,7 +661,7 @@ describe("stage 4 review fixes", () => {
     fixture.backend.seedHistoryMessage(
       hugeSession,
       assistantMessage("msg_huge_text", 1_700_000_100_000, [
-        { type: "text", text: "X".repeat(140 * 1024) }
+        { type: "text", text: "X".repeat(600 * 1024) }
       ])
     );
     const hugeError = expectToolError(
@@ -685,7 +685,7 @@ describe("stage 4 review fixes", () => {
           id: "tool_huge",
           name: "shell",
           executed: true,
-          state: { status: "completed", input: "T".repeat(140 * 1024) },
+          state: { status: "completed", input: "T".repeat(600 * 1024) },
           time: { created: 1_700_000_200_000 }
         }
       ])
