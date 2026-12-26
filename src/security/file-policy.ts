@@ -222,7 +222,10 @@ function isDefaultSensitivePath(relativePath: string): boolean {
   const segments = relativePath.toLowerCase().split("/");
   const basename = segments.at(-1)!;
   if (segments.includes(".git")) return true;
-  if (segments.slice(0, -1).some((segment) => CREDENTIAL_DIRECTORIES.has(segment))) {
+  if (
+    CREDENTIAL_DIRECTORIES.has(basename) ||
+    segments.slice(0, -1).some((segment) => CREDENTIAL_DIRECTORIES.has(segment))
+  ) {
     return true;
   }
   if (
