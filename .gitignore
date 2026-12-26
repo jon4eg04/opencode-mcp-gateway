@@ -9,3 +9,4 @@ coverage
 .opencode-chatgpt-bridge.json
 gateway.config.json
 gateway.config.*.json
+!gateway.config.example.json
