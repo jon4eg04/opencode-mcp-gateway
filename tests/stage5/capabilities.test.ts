@@ -907,7 +907,7 @@ describe("stage 5 permission configuration", () => {
     vi.unstubAllEnvs();
   });
 
-  it("rejects legacy project permissions with migration guidance and accepts allowAllSessions", async () => {
+  it("rejects legacy project permissions with removal guidance and accepts allowAllSessions", async () => {
     const root = await makeTempDir("stage5-config-");
     tempDirs.push(root);
     const projectDir = await makeProjectDir(root);
@@ -923,8 +923,19 @@ describe("stage 5 permission configuration", () => {
         }
       ]
     });
-    expect(() => loadConfig(["--config", legacyPath])).toThrow(
-      /migrate-permissions|legacy|remove.*permissions/i
+    let legacyError: unknown;
+    try {
+      loadConfig(["--config", legacyPath]);
+    } catch (error) {
+      legacyError = error;
+    }
+    expect(legacyError).toBeInstanceOf(Error);
+    expect(String((legacyError as Error).message)).toMatch(
+      /legacy.*projects\[\]\.permissions|remove.*projects\[\]\.permissions/i
+    );
+    expect(String((legacyError as Error).message)).toMatch(/remove.*projects\[\]\.permissions/i);
+    expect(String((legacyError as Error).message)).not.toMatch(
+      /migrate-permissions|--apply|migration/i
     );
 
     const allowAllPath = join(root, "allow-all.config.json");

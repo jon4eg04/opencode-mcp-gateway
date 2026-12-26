@@ -84,7 +84,7 @@ A neutral JSON example is in [`gateway.config.example.json`](gateway.config.exam
 - `server.host` must remain loopback in the normal deployment; `allowedHosts` is the Host-header allowlist. Listener options can also be overridden by CLI flags `--host`, `--port`, `--allowed-host`, `--instructions-file`, `--opencode-url`.
 - `opencode.baseUrl` is an explicit loopback `http://` URL without credentials or path. The Gateway uses one existing OpenCode v2 process for all projects. It does not spawn or stop OpenCode.
 - `projects[].directory` is an explicit canonical project directory. Every operation checks the session/project location and canonical project path. `readDenyPatterns` extends the built-in sensitive-path policy for Gateway file reads/find/diff/VCS only.
-- **Permissions belong to OpenCode.** Gateway does not define, inject, or match its own permission policy: session creation sends no `permissions`, MCP arguments cannot change permissions, and native global/project/agent/session/saved-approval rules are enforced by OpenCode. Gateway lists pending permission/form requests read-only and never approves, rejects, remembers, or replies; handle prompts in the OpenCode UI. Legacy `projects[].permissions` is rejected loudly by `start`/`doctor`; see [Legacy Gateway permission migration](#legacy-gateway-permission-migration).
+- **Permissions belong to OpenCode.** Gateway does not define, inject, or match its own permission policy: session creation sends no `permissions`, MCP arguments cannot change permissions, and native global/project/agent/session/saved-approval rules are enforced by OpenCode. Gateway lists pending permission/form requests read-only and never approves, rejects, remembers, or replies; handle prompts in the OpenCode UI. Legacy `projects[].permissions` is rejected loudly by `start`/`doctor`; remove it from the config.
 - `projects[].allowedSessionIds` is an explicit opt-in for controlling specific existing native sessions that are not Gateway-managed. `projects[].allowAllSessions: true` allows send/abort/model/agent control for all verified sessions of that configured project without listing IDs. Both preserve project membership, provenance, parent/fork restrictions, busy guards and foreign-project isolation. Read-only visibility still does not grant write/control access.
 - Native permissions are not an OS sandbox. Allowing `shell` lets the agent run commands with the OpenCode process user's OS rights, not confined to the project directory; Gateway cannot isolate same-user processes or replace OS-level confinement.
 
@@ -207,27 +207,6 @@ Tools registered by the Gateway:
 - Server Instructions refresh after reconnect is intentionally tracked for final connection verification. R1.1 auto-start/recovery and R2 multi-environment routing are not implemented.
 
 ## Migration from v1 / legacy bridge
-
-### Legacy Gateway permission migration
-
-Earlier Gateway versions wrote a deny-all baseline plus `projects[].permissions` into sessions they created. Those legacy policy rules are no longer enforced by Gateway, and `projects[].permissions` must be removed from the Gateway config.
-
-1. Keep the old config file for one migration run with `OPENCODE_SERVER_PASSWORD` set.
-2. Preview affected Gateway-managed sessions without writing anything:
-
-   ```bash
-   opencode-chatgpt-bridge migrate-permissions --config <path>
-   ```
-
-3. Apply changes through the standard OpenCode API (`PATCH /api/session/{id}`), verifying each readback:
-
-   ```bash
-   opencode-chatgpt-bridge migrate-permissions --config <path> --apply
-   ```
-
-4. Remove `projects[].permissions` from the Gateway config and validate with `doctor`.
-
-Migration only touches sessions carrying the Gateway metadata marker whose session permissions exactly start with the old Gateway-compatible prefix (including known legacy action aliases such as `bash`/`shell`). Trailing plugin/user rules are preserved. Ordinary Desktop sessions, user settings, session metadata and third-party plugin rules are never changed automatically; ambiguous, unmanaged, foreign, moved or incompatible sessions are skipped and reported. Applying is idempotent.
 
 The following legacy mechanisms are removed or explicitly unsupported:
 

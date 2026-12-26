@@ -22,7 +22,6 @@ type Provenance = {
 type MinimalPathItem = {
   get?: unknown;
   post?: unknown;
-  patch?: unknown;
 };
 
 const provenance = loadFixture<Provenance>("provenance.json");
@@ -55,7 +54,6 @@ describe("OpenCode v2.6.7 contract fixtures", () => {
       "POST /api/session",
       "GET /api/session/active",
       "GET /api/session/{sessionID}",
-      "PATCH /api/session/{sessionID}",
       "POST /api/session/{sessionID}/prompt",
       "GET /api/session/{sessionID}/message",
       "POST /api/session/{sessionID}/interrupt",
@@ -78,7 +76,6 @@ describe("OpenCode v2.6.7 contract fixtures", () => {
       expect(operations.has(operation), operation).toBe(true);
     }
     expect(subset.paths["/api/session/{sessionID}/prompt"]?.post).toBeDefined();
-    expect(subset.paths["/api/session/{sessionID}"]?.patch).toBeDefined();
     expect(subset.paths["/api/session"]?.get).toBeDefined();
   });
 

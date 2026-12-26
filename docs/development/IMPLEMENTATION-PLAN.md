@@ -104,14 +104,14 @@
 Основание: согласованное решение владельца по `docs/development/PERMISSIONS-AUDIT.md` (2026-12-26).
 
 - Сначала обновить SPEC и написать RED-тесты; не менять production code до подтверждённого RED.
-- Убрать собственную permission policy Gateway: `projects[].permissions` удалить из runtime-схемы с явной ошибкой миграции (не игнорировать молча), не передавать `permissions` в `POST /api/session`, не сравнивать native `session.permissions` с конфигурацией и не возвращать policy в `opencode_capabilities`. Обеспечить невозможность изменения permissions через MCP-аргументы.
+- Убрать собственную permission policy Gateway: `projects[].permissions` удалить из runtime-схемы с явной ошибкой, требующей удалить настройку (не игнорировать молча), не передавать `permissions` в `POST /api/session`, не сравнивать native `session.permissions` с конфигурацией и не возвращать policy в `opencode_capabilities`. Обеспечить невозможность изменения permissions через MCP-аргументы.
 - Добавить доверенную настройку проекта `allowAllSessions: true` для управления всеми проверенными сессиями этого проекта без перечисления ID; сохранить `allowedSessionIds`, project scope, provenance, parent/fork ограничения, busy guard и идемпотентность.
-- Реализовать явную операторскую CLI-процедуру `migrate-permissions` (dry-run по умолчанию, `--apply` для записи) через штатный `PATCH /api/session/{id}`: менять только Gateway-managed сессии с однозначно совпадающим префиксом legacy Gateway policy (включая известные legacy-алиасы `bash`/`shell` и др.), сохранять добавленные правила плагинов/пользователя, пропускать неоднозначные и обычные Desktop-сессии. Автоматической миграции при старте нет.
-- Покрыть тестами: создание без override native permissions; сохранение native build/plan/explore и сессионных правил; управление существующими Desktop-сессиями через `allowAllSessions`/`allowedSessionIds`; изоляцию проектов; отсутствие блокировки при штатном изменении permissions; миграцию конфигурации и legacy сессий (dry-run/apply/idempotency/plugin tail/foreign skip); сохранение остальных защитных механизмов. Обновить fixtures/contracts при необходимости.
+- Миграция legacy permissions не реализуется: владелец удаляет экспериментальные Gateway-сессии, а `projects[].permissions` должен быть удалён из конфигурации.
+- Покрыть тестами: создание без override native permissions; сохранение native build/plan/explore и сессионных правил; управление существующими Desktop-сессиями через `allowAllSessions`/`allowedSessionIds`; изоляцию проектов; отсутствие блокировки при штатном изменении permissions; явное отклонение устаревшего `projects[].permissions`; сохранение остальных защитных механизмов. Обновить fixtures/contracts при необходимости.
 - Обновить SPEC, IMPLEMENTATION-PLAN, README, `gateway.config.example.json`, `.env.example` при необходимости, `MCP-INSTRUCTIONS.md`, описания capabilities и эксплуатационные инструкции; явно разделить ответственность Gateway/OpenCode/ОС и зафиксировать, что разрешённый shell не ограничен проектной директорией на уровне ОС.
 - Выполнить `pnpm run validate` и CI Windows/Ubuntu. Платные LLM/live-тесты без отдельного согласования не запускать, рабочую инфраструктуру/конфигурацию и реальные сессии до ревью не менять. После проверки и согласования запушить изменения в `v2/windows`; `main` не трогать.
 
-**Гейт:** RED→GREEN подтверждён, validate и CI Windows/Ubuntu зелёные, документация согласована с поведением, legacy-миграция безопасна и идемпотентна, отчёт представлен на ревью.
+**Гейт:** RED→GREEN подтверждён, validate и CI Windows/Ubuntu зелёные, документация согласована с поведением, устаревший `projects[].permissions` отклоняется с понятной ошибкой, отчёт представлен на ревью.
 
 ## Правила каждого этапа
 

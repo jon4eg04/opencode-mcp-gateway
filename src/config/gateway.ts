@@ -3,10 +3,6 @@ import { z } from "zod/v4";
 import { UserError } from "../errors.js";
 import { loadInstructions, type LoadedInstructions } from "../mcp/instructions.js";
 import { validateProjects, type ProjectConfig } from "../security/projects.js";
-import {
-  type LegacyPermissionRule,
-  validateLegacyProjectPermissions
-} from "../security/legacy-permissions.js";
 import { isLoopbackHostname } from "../security/loopback.js";
 import { readProtectedFileSync } from "../security/secure-file.js";
 
@@ -57,7 +53,6 @@ export type ParsedCliOptions = {
   instructionsFile?: string;
   opencodeUrl?: string;
   force?: boolean;
-  apply?: boolean;
 };
 
 const projectSchema = z
@@ -70,10 +65,6 @@ const projectSchema = z
     readDenyPatterns: z.array(z.string()).optional()
   })
   .strict();
-
-const legacyProjectSchema = projectSchema.extend({
-  permissions: z.array(z.unknown()).optional()
-});
 
 const subjectSchema = z
   .object({
@@ -112,26 +103,6 @@ const fileSchema = z
     projects: z.array(projectSchema)
   })
   .strict();
-
-const legacyFileSchema = z
-  .object({
-    server: serverSchema.optional(),
-    opencode: z.object({ baseUrl: z.string().min(1) }).strict(),
-    auth: authSchema.optional(),
-    projects: z.array(legacyProjectSchema)
-  })
-  .strict();
-
-export type LegacyMigrationProject = {
-  project: ProjectConfig;
-  legacyPermissions: LegacyPermissionRule[];
-};
-
-export type LegacyMigrationConfig = {
-  apply: boolean;
-  opencode: GatewayConfig["opencode"];
-  projects: LegacyMigrationProject[];
-};
 
 const LEGACY_CLI_FLAGS = new Set([
   "token",
@@ -211,13 +182,6 @@ export function parseCliOptions(
         throw new UserError("--force accepts no value or true/false");
       }
       options.force = inlineValue === undefined ? true : inlineValue === "true";
-      continue;
-    }
-    if (key === "apply") {
-      if (inlineValue !== undefined && !["true", "false"].includes(inlineValue)) {
-        throw new UserError("--apply accepts no value or true/false");
-      }
-      options.apply = inlineValue === undefined ? true : inlineValue === "true";
       continue;
     }
     let value = inlineValue;
@@ -377,7 +341,7 @@ function legacyProjectPermissionsError(value: unknown): string | null {
   if (!project) return null;
   const id = (project as { id?: unknown }).id;
   const label = typeof id === "string" && id.trim() ? `Project ${id.trim()}` : "A project";
-  return `${label} uses legacy projects[].permissions, which the Gateway no longer supports: OpenCode owns tool permissions. Run "opencode-chatgpt-bridge migrate-permissions --config <path>" (dry-run), then repeat with "--apply", and remove projects[].permissions from this Gateway config.`;
+  return `${label} uses legacy projects[].permissions, which the Gateway no longer supports: OpenCode owns tool permissions. Remove projects[].permissions from this Gateway config.`;
 }
 
 export function parseGatewayConfigObject(value: unknown): z.infer<typeof fileSchema> {
@@ -476,54 +440,6 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): GatewayConfi
     auth,
     projects,
     instructions
-  };
-}
-
-export function loadMigrationConfig(argv: string[] = process.argv.slice(2)): LegacyMigrationConfig {
-  const env = process.env;
-  assertNoLegacyEnvironment(env);
-  const cli = parseCliOptions(argv, new Set(["config", "opencode-url", "apply"]));
-  const configPathRaw = cli.configPath ?? env.OPENCODE_GATEWAY_CONFIG?.trim();
-  if (!configPathRaw) {
-    throw new UserError("Configuration file is required (--config or OPENCODE_GATEWAY_CONFIG)");
-  }
-  const configPath = resolve(configPathRaw);
-  const text = readProtectedFileSync(configPath);
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(text);
-  } catch {
-    throw new UserError(`Configuration file is not valid JSON: ${configPath}`);
-  }
-  let raw: z.infer<typeof legacyFileSchema>;
-  try {
-    raw = legacyFileSchema.parse(parsedJson);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      throw new UserError(`Invalid configuration: ${formatZodError(error)}`);
-    }
-    throw error;
-  }
-  const username = env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
-  const password = env.OPENCODE_SERVER_PASSWORD;
-  if (!password) {
-    throw new UserError("OPENCODE_SERVER_PASSWORD is required for OpenCode Basic Auth");
-  }
-  const baseUrl = validateLoopbackBackendUrl(
-    cli.opencodeUrl ?? env.OPENCODE_BASE_URL?.trim() ?? raw.opencode.baseUrl
-  );
-  const legacyPermissions = raw.projects.map(
-    (project) => validateLegacyProjectPermissions(project.permissions) ?? []
-  );
-  const projectInputs = raw.projects.map(({ permissions: _permissions, ...project }) => project);
-  const projects = validateProjects(projectInputs);
-  return {
-    apply: cli.apply === true,
-    opencode: { baseUrl, username, password },
-    projects: projects.map((project, index) => ({
-      project,
-      legacyPermissions: legacyPermissions[index] ?? []
-    }))
   };
 }
 

@@ -102,9 +102,6 @@ type Behavior = {
   ignoreSwitchModel?: boolean;
   failSwitchModelStatus?: number;
   commitThenFailSwitchModelStatus?: number;
-  ignorePatchPermissions?: boolean;
-  failPatchPermissionsStatus?: number;
-  commitThenFailPatchPermissionsStatus?: number;
   switchAgentDelayMs?: number;
   ignoreSwitchAgent?: boolean;
   failSwitchAgentStatus?: number;
@@ -655,35 +652,6 @@ export async function startSessionBackend(
         return;
       }
       sendJson(res, 200, { data: structuredClone(session) });
-      return;
-    }
-
-    const sessionPatch = pathname.match(/^\/api\/session\/([^/]+)$/);
-    if (method === "PATCH" && sessionPatch) {
-      if (behavior.failPatchPermissionsStatus) {
-        sendJson(res, behavior.failPatchPermissionsStatus, { error: "patch_permissions_failed" });
-        return;
-      }
-      const sessionId = decodeURIComponent(sessionPatch[1] ?? "");
-      const session = sessions.find((item) => item.id === sessionId);
-      if (!session) {
-        sendJson(res, 404, { error: "session_not_found" });
-        return;
-      }
-      const payload = (body ?? {}) as { permissions?: unknown };
-      if (!Array.isArray(payload.permissions)) {
-        sendJson(res, 400, { error: "invalid_permissions" });
-        return;
-      }
-      if (!behavior.ignorePatchPermissions) {
-        session.permissions = structuredClone(payload.permissions) as BackendSession["permissions"];
-      }
-      if (behavior.commitThenFailPatchPermissionsStatus) {
-        sendJson(res, behavior.commitThenFailPatchPermissionsStatus, { error: "patch_uncertain" });
-        return;
-      }
-      res.writeHead(204);
-      res.end();
       return;
     }
 

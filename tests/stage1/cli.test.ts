@@ -263,4 +263,20 @@ describe("stage 1 CLI lifecycle", () => {
       expect(result.stdout + result.stderr, command).toMatch(/unsupported|migration|removed/i);
     }
   });
+
+  it("does not expose the removed permission migration command or --apply option", async () => {
+    const root = await tempDir();
+    const help = await runCli(["help"], { cwd: root, timeoutMs: 5_000 });
+    expect(help.timedOut).toBe(false);
+    expect(help.code).toBe(0);
+    expect(help.stdout + help.stderr).not.toMatch(/migrate-permissions|--apply/i);
+
+    const removed = await runCli(["migrate-permissions", "--config", "missing.json"], {
+      cwd: root,
+      timeoutMs: 5_000
+    });
+    expect(removed.timedOut).toBe(false);
+    expect(removed.code).not.toBe(0);
+    expect(removed.stdout + removed.stderr).toMatch(/unknown command/i);
+  });
 });
