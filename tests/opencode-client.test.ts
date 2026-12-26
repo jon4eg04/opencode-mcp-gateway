@@ -499,6 +499,111 @@ describe("OpenCode v2 typed client", () => {
     }
   });
 
+  it("applies separate bounded limits to model/agent catalogs while keeping the global response limit", async () => {
+    const baseModel = {
+      id: "catalog-model",
+      modelID: "catalog-model",
+      providerID: "catalog-provider",
+      type: "chat",
+      family: "catalog",
+      name: "Catalog Model",
+      package: "catalog-package",
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      variants: [{ id: "low" }],
+      time: { released: 1700000000000 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: { context: 100000, output: 10000 }
+    };
+    const baseAgent = {
+      id: "catalog-agent",
+      name: "Catalog Agent",
+      request: {},
+      mode: "primary",
+      hidden: false,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }]
+    };
+    const envelope = (directory: string, data: unknown[]) => ({
+      location: { directory },
+      data
+    });
+    type CatalogClient = TestClient & {
+      listModels: (directory: string) => Promise<unknown[]>;
+      listAgents: (directory: string) => Promise<unknown[]>;
+      listSessions: (options: { directory: string }) => Promise<unknown>;
+    };
+    const directory = "/workspace/example-project";
+
+    const validLargeModel = makeClient(async () =>
+      jsonResponse(
+        envelope(directory, [{ ...baseModel, package: "P".repeat(180 * 1024) }])
+      )
+    );
+    await expect(
+      (validLargeModel.client as unknown as CatalogClient).listModels(directory)
+    ).resolves.toHaveLength(1);
+
+    const oversizedModel = makeClient(async () =>
+      jsonResponse(
+        envelope(directory, [
+          { ...baseModel, package: "P".repeat(1024 * 1024 + 1024) }
+        ])
+      )
+    );
+    const modelError = await rejectionOf(
+      (oversizedModel.client as unknown as CatalogClient).listModels(directory)
+    );
+    expect(modelError.code).toBe("PROTOCOL");
+    expect(modelError.message).toMatch(/size limit/i);
+
+    const validLargeAgent = makeClient(async () =>
+      jsonResponse(
+        envelope(directory, [{ ...baseAgent, system: "S".repeat(180 * 1024) }])
+      )
+    );
+    await expect(
+      (validLargeAgent.client as unknown as CatalogClient).listAgents(directory)
+    ).resolves.toHaveLength(1);
+
+    const oversizedAgent = makeClient(async () =>
+      jsonResponse(
+        envelope(directory, [{ ...baseAgent, system: "S".repeat(300 * 1024) }])
+      )
+    );
+    const agentError = await rejectionOf(
+      (oversizedAgent.client as unknown as CatalogClient).listAgents(directory)
+    );
+    expect(agentError.code).toBe("PROTOCOL");
+    expect(agentError.message).toMatch(/size limit/i);
+
+    const session = loadFixture<{ data: Record<string, unknown> }>(
+      "responses/session.json"
+    ).data;
+    const oversizedSession = makeClient(async () =>
+      jsonResponse({
+        data: [{ ...session, title: "T".repeat(140 * 1024) }],
+        cursor: { previous: null, next: null }
+      })
+    );
+    const globalError = await rejectionOf(
+      (oversizedSession.client as unknown as CatalogClient).listSessions({ directory })
+    );
+    expect(globalError.code).toBe("PROTOCOL");
+    expect(globalError.message).toMatch(/size limit/i);
+
+    const invalidModel = makeClient(async () =>
+      jsonResponse(
+        envelope(directory, [{ ...baseModel, unexpected: "FIELD_SENTINEL" }])
+      )
+    );
+    const invalidError = await rejectionOf(
+      (invalidModel.client as unknown as CatalogClient).listModels(directory)
+    );
+    expect(invalidError.code).toBe("PROTOCOL");
+    expect(invalidError.message).not.toContain("FIELD_SENTINEL");
+  });
+
   it("implements exact OpenCode v2.6.7 session list/create/get routes and schemas", async () => {
     const session = loadFixture<{ data: Record<string, unknown> }>("responses/session.json").data;
     const listFixture = loadFixture<{

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/env.js";
 import { validateConfiguredPermissionRules } from "../../src/security/permissions.js";
+import { MAX_SERIALIZED_TOOL_RESULT_BYTES } from "../../src/mcp/results.js";
 import {
   BACKEND_PASSWORD,
   VALID_TOKEN,
@@ -212,6 +213,55 @@ describe("stage 5 models agents permissions and forms", () => {
       expect(serialized).not.toContain(secret);
     }
     expect(serialized).not.toMatch(/settings|headers|system|instructions|apiKey|permissions"/);
+  });
+
+  it("handles a large legitimate model and agent catalog within endpoint bounds without loosening the MCP result cap", async () => {
+    const fixture = await startFixture();
+    const modelTemplate = fixture.backend.models[0]!;
+    const agentTemplate = fixture.backend.agents[0]!;
+    for (let index = 0; index < 420; index += 1) {
+      fixture.backend.seedModel({
+        ...structuredClone(modelTemplate),
+        id: `catalog-model-${index}`,
+        modelID: `catalog-model-${index}`,
+        providerID: "catalog-provider",
+        name: `Catalog Model ${index}`,
+        package: `BIG_MODEL_PACKAGE_SENTINEL-${index}-${"P".repeat(360)}`,
+        settings: { apiKey: `BIG_MODEL_SETTINGS_SENTINEL_${index}` },
+        headers: { Authorization: `Bearer BIG_MODEL_HEADER_SENTINEL_${index}` },
+        variants: [{ id: "low" }, { id: "high" }]
+      });
+    }
+    for (let index = 0; index < 180; index += 1) {
+      fixture.backend.seedAgent({
+        ...structuredClone(agentTemplate),
+        id: `catalog-agent-${index}`,
+        name: `Catalog Agent ${index}`,
+        description: `Catalog agent ${index}`,
+        system: `BIG_AGENT_SYSTEM_SENTINEL_${index} ${"A".repeat(700)}`,
+        request: { apiKey: `BIG_AGENT_REQUEST_SENTINEL_${index}` }
+      });
+    }
+
+    const outcome = await callTool(
+      fixture.connection,
+      "opencode_capabilities",
+      { projectId: "project-a" }
+    );
+    const capabilities = expectSuccess(outcome);
+    expect(capabilities.models.length).toBeGreaterThanOrEqual(424);
+    expect(capabilities.agents.length).toBeGreaterThanOrEqual(184);
+    const serializedResult = JSON.stringify(outcome.result);
+    expect(Buffer.byteLength(serializedResult, "utf8")).toBeLessThanOrEqual(
+      MAX_SERIALIZED_TOOL_RESULT_BYTES
+    );
+    expect(serializedResult).not.toContain("BIG_MODEL_PACKAGE_SENTINEL");
+    expect(serializedResult).not.toContain("BIG_MODEL_SETTINGS_SENTINEL");
+    expect(serializedResult).not.toContain("BIG_MODEL_HEADER_SENTINEL");
+    expect(serializedResult).not.toContain("BIG_AGENT_SYSTEM_SENTINEL");
+    expect(serializedResult).not.toContain("BIG_AGENT_REQUEST_SENTINEL");
+    expect(serializedResult).not.toContain(fixture.projectA);
+    expect(serializedResult).not.toMatch(/settings|headers|system|apiKey/);
   });
 
   it("validates optional verified model/agent on create and includes them in idempotency", async () => {

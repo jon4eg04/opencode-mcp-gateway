@@ -14,6 +14,13 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MIN_BOUNDED_READ_RESPONSE_BYTES = 2048;
 
 const DEFAULT_MAX_RESPONSE_BYTES = 128 * 1024;
+// Real OpenCode 2.6.7 catalogs are much larger than ordinary API responses:
+// /api/model carries provider/model metadata that is stripped before the safe
+// MCP DTO is built (observed ~324 KiB for 394 models), while /api/agent is
+// compact (observed ~8.8 KiB for 7 agents). Keep these endpoint-specific
+// limits bounded and do not raise the global per-request limit.
+export const MAX_MODEL_CATALOG_RESPONSE_BYTES = 1024 * 1024;
+export const MAX_AGENT_CATALOG_RESPONSE_BYTES = 256 * 1024;
 
 export type OpencodeClientErrorCode =
   | "VALIDATION"
@@ -62,6 +69,7 @@ export type OpencodeRequestOptions<T> = {
   body?: unknown;
   expectStatus?: number | number[];
   deadlineAt?: number;
+  maxResponseBytes?: number;
   decode?: (value: unknown) => T;
 };
 
@@ -808,7 +816,7 @@ export class OpencodeClient {
           redirect: "manual"
         },
         timeoutMs,
-        this.maxResponseBytes,
+        options.maxResponseBytes ?? this.maxResponseBytes,
         this.fetchImpl
       );
     } catch (error) {
@@ -1163,6 +1171,7 @@ export class OpencodeClient {
       path: "/api/model",
       location: directory,
       expectStatus: 200,
+      maxResponseBytes: MAX_MODEL_CATALOG_RESPONSE_BYTES,
       ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => modelListEnvelopeSchema.parse(value)
     });
@@ -1178,6 +1187,7 @@ export class OpencodeClient {
       path: "/api/agent",
       location: directory,
       expectStatus: 200,
+      maxResponseBytes: MAX_AGENT_CATALOG_RESPONSE_BYTES,
       ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
       decode: (value) => agentListEnvelopeSchema.parse(value)
     });
