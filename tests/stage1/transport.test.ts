@@ -328,15 +328,19 @@ describe("stage 1 MCP transport and auth", () => {
           "opencode_abort",
           "opencode_capabilities",
           "opencode_create_session",
+          "opencode_find_files",
+          "opencode_get_diff",
           "opencode_get_messages",
           "opencode_get_session",
           "opencode_get_session_status",
           "opencode_list_forms",
           "opencode_list_permissions",
           "opencode_list_sessions",
+          "opencode_read_file",
           "opencode_send_message",
           "opencode_set_agent",
-          "opencode_set_model"
+          "opencode_set_model",
+          "opencode_vcs_status"
         ]);
         const writeTools = new Set([
           "opencode_create_session",

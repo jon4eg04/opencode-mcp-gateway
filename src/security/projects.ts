@@ -2,6 +2,11 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { UserError } from "../errors.js";
 import {
+  isReadDeniedPath,
+  normalizeProjectRelativePath,
+  validateReadDenyPatterns
+} from "./file-policy.js";
+import {
   validateConfiguredPermissionRules,
   type PermissionRule
 } from "./permissions.js";
@@ -12,6 +17,7 @@ export type ProjectInput = {
   directory: string;
   allowedSessionIds?: string[];
   permissions?: PermissionRule[];
+  readDenyPatterns?: string[];
 };
 
 export type ProjectConfig = {
@@ -20,6 +26,7 @@ export type ProjectConfig = {
   directory: string;
   allowedSessionIds?: string[];
   permissions?: PermissionRule[];
+  readDenyPatterns?: string[];
 };
 
 export type ProjectSummary = {
@@ -116,12 +123,14 @@ export function validateProjects(inputs: ProjectInput[]): ProjectConfig[] {
       allowedSessionIds = [...new Set(input.allowedSessionIds)];
     }
     const permissions = validateConfiguredPermissionRules(input.permissions);
+    const readDenyPatterns = validateReadDenyPatterns(input.readDenyPatterns);
     projects.push({
       id,
       name,
       directory: canonical,
       ...(allowedSessionIds ? { allowedSessionIds } : {}),
-      ...(permissions !== undefined ? { permissions } : {})
+      ...(permissions !== undefined ? { permissions } : {}),
+      ...(readDenyPatterns !== undefined ? { readDenyPatterns } : {})
     });
   }
 
@@ -179,27 +188,18 @@ export class ProjectRegistry {
     });
   }
 
-  resolveRelativePath(projectId: string, relativePath: string): string {
+  isReadDenied(projectId: string, relativePath: string): boolean {
     const project = this.get(projectId);
-    if (typeof relativePath !== "string" || relativePath.length === 0 || relativePath.includes("\0")) {
-      throw new UserError("File path must be a non-empty project-relative path");
-    }
-    if (
-      isAbsolute(relativePath) ||
-      /^[A-Za-z]:/.test(relativePath) ||
-      relativePath.startsWith("\\\\") ||
-      relativePath.startsWith("//") ||
-      relativePath.startsWith("\\")
-    ) {
-      throw new UserError("Absolute, drive-qualified or device paths are not allowed");
-    }
-    const segments = relativePath.split(/[\\/]/);
-    if (segments.some((segment) => segment === ".." || segment === "")) {
-      throw new UserError("Path traversal or empty path segments are not allowed");
-    }
-    if (process.platform === "win32" && segments.some((segment) => segment.includes(":"))) {
-      throw new UserError("Windows alternate data stream paths are not allowed");
-    }
+    return isReadDeniedPath(
+      normalizeProjectRelativePath(relativePath),
+      project.readDenyPatterns
+    );
+  }
+
+  resolveRelativePath(projectId: string, relativePath: string): string {
+    const project = this.getVerified(projectId);
+    const normalizedPath = normalizeProjectRelativePath(relativePath);
+    const segments = normalizedPath.split("/");
 
     let projectRoot: string;
     try {
@@ -211,6 +211,32 @@ export class ProjectRegistry {
       throw new UserError("Project directory no longer resolves to its configured canonical location");
     }
 
+    const nestedRoots: string[] = [];
+    for (const other of this.projects) {
+      if (other.id === project.id) continue;
+      try {
+        const otherCanonical = realpathSync(other.directory);
+        if (
+          pathKey(otherCanonical) !== pathKey(projectRoot) &&
+          isInside(projectRoot, otherCanonical)
+        ) {
+          nestedRoots.push(otherCanonical);
+        }
+      } catch {
+        // Unavailable sibling projects cannot register a usable nested root.
+      }
+    }
+    const assertOwnedTarget = (target: string): void => {
+      if (!isInside(projectRoot, target)) {
+        throw new UserError("Resolved path escapes the selected project");
+      }
+      for (const nestedRoot of nestedRoots) {
+        if (isInside(nestedRoot, target)) {
+          throw new UserError("Resolved path enters another registered project");
+        }
+      }
+    };
+
     let current = projectRoot;
     const missing: string[] = [];
     let missingStarted = false;
@@ -221,9 +247,7 @@ export class ProjectRegistry {
         continue;
       }
       const next = resolve(current, segment);
-      if (!isInside(projectRoot, next)) {
-        throw new UserError("Resolved path escapes the selected project");
-      }
+      assertOwnedTarget(next);
       let info;
       try {
         info = lstatSync(next);
@@ -247,9 +271,7 @@ export class ProjectRegistry {
         } catch {
           throw new UserError("Path contains an unresolvable link");
         }
-        if (!isInside(projectRoot, resolved)) {
-          throw new UserError("Resolved path escapes the selected project through a link");
-        }
+        assertOwnedTarget(resolved);
         current = resolved;
       } else {
         current = next;
@@ -263,10 +285,10 @@ export class ProjectRegistry {
       } catch {
         throw new UserError("Resolved path cannot be canonicalized");
       }
-      if (!isInside(projectRoot, canonicalParent)) {
-        throw new UserError("Resolved path escapes the selected project");
-      }
-      return resolve(canonicalParent, ...missing);
+      assertOwnedTarget(canonicalParent);
+      const target = resolve(canonicalParent, ...missing);
+      assertOwnedTarget(target);
+      return target;
     }
 
     let canonicalTarget: string;
@@ -275,9 +297,7 @@ export class ProjectRegistry {
     } catch {
       throw new UserError("Resolved path cannot be canonicalized");
     }
-    if (!isInside(projectRoot, canonicalTarget)) {
-      throw new UserError("Resolved path escapes the selected project");
-    }
+    assertOwnedTarget(canonicalTarget);
     return canonicalTarget;
   }
 }

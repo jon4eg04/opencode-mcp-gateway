@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { ToolError } from "../mcp/results.js";
 import {
@@ -15,6 +16,7 @@ import {
   type OpencodeSession
 } from "../opencode/client.js";
 import { UserError } from "../errors.js";
+import { normalizeProjectRelativePath } from "../security/file-policy.js";
 import {
   ProjectRegistry,
   projectPathKey,
@@ -32,6 +34,13 @@ import {
   type MessageFilter,
   type SessionCursorContext
 } from "./cursors.js";
+import { findProjectFiles } from "../workspace/find.js";
+import { readGitStatus } from "../workspace/git-status.js";
+import { normalisePath } from "../workspace/path-utils.js";
+import {
+  decodeUtf8Fragment,
+  isPlausibleUtf8Prefix
+} from "../workspace/utf8.js";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 50;
@@ -60,6 +69,19 @@ const MAX_PERMISSION_RESOURCES = 20;
 const MAX_PERMISSION_MESSAGE_BYTES = 1024;
 const MAX_FORM_FIELDS = 20;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_MESSAGE_ID_LENGTH = 256;
+const DEFAULT_READ_BYTES = 16 * 1024;
+const MAX_READ_BYTES = 16 * 1024;
+const MAX_READ_OFFSET_BYTES = 1024 * 1024 * 1024;
+const READ_PREFIX_SNIFF_BYTES = 8192;
+const DEFAULT_FIND_LIMIT = 20;
+const MAX_FIND_LIMIT = 50;
+const MAX_FIND_QUERY_LENGTH = 200;
+const MAX_DIFF_FILES = 50;
+const MAX_DIFF_PATCH_BYTES = 24 * 1024;
+const MAX_DIFF_TOTAL_PATCH_BYTES = 64 * 1024;
+const MAX_DIFF_CONTEXT = 20;
+const MAX_VCS_FILES = 50;
 const ABORT_SCOPE_WARNING =
   "Interrupt applies only to execution owned by this OpenCode server process; work in another process, including Desktop, is not affected.";
 
@@ -306,6 +328,94 @@ export type ListFormsResult = {
   forms: PublicForm[];
   returned: number;
   truncated: boolean;
+};
+export type GetDiffInput = {
+  projectId: string;
+  sessionId: string;
+  from: string;
+  to?: string;
+  context?: number;
+};
+export type PublicDiffFile = {
+  file: string;
+  status: "added" | "deleted" | "modified";
+  additions: number;
+  deletions: number;
+  patch: string;
+  truncated: boolean;
+};
+export type GetDiffResult = {
+  projectId: string;
+  sessionId: string;
+  fromMessageId: string;
+  toMessageId: string | null;
+  context: number | null;
+  files: PublicDiffFile[];
+  returned: number;
+  truncated: boolean;
+  omitted: { unsafe: number; sensitive: number; limit: number };
+  limitations: string[];
+};
+export type ReadFileInput = {
+  projectId: string;
+  path: string;
+  offsetBytes?: number;
+  maxBytes?: number;
+};
+export type ReadFileResult = {
+  projectId: string;
+  path: string;
+  encoding: "utf8";
+  text: string;
+  offsetBytes: number;
+  nextOffsetBytes: number | null;
+  returnedBytes: number;
+  totalBytes: number;
+  truncated: boolean;
+  redacted: boolean;
+  limitation: string | null;
+};
+export type FindFilesInput = {
+  projectId: string;
+  query: string;
+  type?: "file" | "directory";
+  limit?: number;
+};
+export type PublicFoundFile = { path: string; type: "file" | "directory" };
+export type FindFilesResult = {
+  projectId: string;
+  query: string;
+  type: "file" | "directory" | null;
+  limit: number;
+  results: PublicFoundFile[];
+  returned: number;
+  truncated: boolean;
+  omittedSensitive: number;
+  omittedUnsafe: number;
+  limitations: string[];
+};
+export type VcsStatusInput = { projectId: string };
+export type PublicVcsFile = {
+  file: string;
+  status: "added" | "deleted" | "modified";
+  additions: number | null;
+  deletions: number | null;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+};
+export type VcsStatusResult = {
+  projectId: string;
+  isGitRepo: boolean;
+  provider: string | null;
+  branch: { current: string | null; default: string | null };
+  files: PublicVcsFile[];
+  returned: number;
+  truncated: boolean;
+  omittedSensitive: number;
+  omittedUnsafe: number;
+  omittedLimit: number;
+  limitations: string[];
 };
 type ExpectedCreateSession = {
   nativeId: string;
@@ -1418,6 +1528,485 @@ export class SessionAccessor {
     }
   }
 
+  async getDiff(input: GetDiffInput): Promise<GetDiffResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      this.validateSessionId(input.sessionId);
+      const fromMessageId = this.validateMessageIdField(input.from, "from");
+      const toMessageId =
+        input.to === undefined ? null : this.validateMessageIdField(input.to, "to");
+      if (toMessageId !== null && toMessageId === fromMessageId) {
+        throw new ToolError("VALIDATION", "from and to must reference different messages", false);
+      }
+      const context = input.context ?? null;
+      if (
+        context !== null &&
+        (typeof context !== "number" ||
+          !Number.isInteger(context) ||
+          context < 0 ||
+          context > MAX_DIFF_CONTEXT)
+      ) {
+        throw new ToolError(
+          "VALIDATION",
+          `context must be an integer between 0 and ${MAX_DIFF_CONTEXT}`,
+          false
+        );
+      }
+
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      await this.getRawGuardedSession(project, input.sessionId, operation);
+      const fromLookup = await this.lookupNativeMessage(
+        input.sessionId,
+        fromMessageId,
+        operation
+      );
+      if (!fromLookup.found) {
+        throw new ToolError("NOT_FOUND", "from message was not found in the session", false);
+      }
+      if (fromLookup.kind !== "user" || fromLookup.source !== "history") {
+        throw new ToolError(
+          "VALIDATION",
+          "from must reference a delivered user message in the session history",
+          false
+        );
+      }
+      if (toMessageId !== null) {
+        const toLookup = await this.lookupNativeMessage(
+          input.sessionId,
+          toMessageId,
+          operation
+        );
+        if (!toLookup.found) {
+          throw new ToolError("NOT_FOUND", "to message was not found in the session", false);
+        }
+        if (toLookup.kind !== "user" || toLookup.source !== "history") {
+          throw new ToolError(
+            "VALIDATION",
+            "to must reference a delivered user message in the session history",
+            false
+          );
+        }
+      }
+
+      const rawFiles = await this.backend(operation, (deadlineAt) =>
+        this.client.getSessionDiff(
+          input.sessionId,
+          {
+            from: fromMessageId,
+            ...(toMessageId !== null ? { to: toMessageId } : {}),
+            ...(context !== null ? { context } : {})
+          },
+          { deadlineAt }
+        )
+      );
+      const files: PublicDiffFile[] = [];
+      const omitted = { unsafe: 0, sensitive: 0, limit: 0 };
+      const limitations = new Set<string>();
+      let totalPatchBytes = 0;
+      for (const raw of rawFiles) {
+        let normalized: string;
+        try {
+          normalized = normalizeProjectRelativePath(raw.file);
+        } catch {
+          omitted.unsafe += 1;
+          limitations.add("unsafe_paths_omitted");
+          continue;
+        }
+        if (this.registry.isReadDenied(project.id, normalized)) {
+          omitted.sensitive += 1;
+          limitations.add("sensitive_paths_omitted");
+          continue;
+        }
+        try {
+          this.registry.resolveRelativePath(project.id, normalized);
+        } catch {
+          omitted.unsafe += 1;
+          limitations.add("unsafe_paths_omitted");
+          continue;
+        }
+        if (files.length >= MAX_DIFF_FILES) {
+          omitted.limit += 1;
+          limitations.add("file_limit");
+          continue;
+        }
+        const remaining = MAX_DIFF_TOTAL_PATCH_BYTES - totalPatchBytes;
+        if (remaining <= 0) {
+          omitted.limit += 1;
+          limitations.add("patch_limit");
+          continue;
+        }
+        const sanitized = this.redactVisibleText(raw.patch);
+        const clipped = truncateUtf8(
+          sanitized,
+          Math.min(MAX_DIFF_PATCH_BYTES, remaining)
+        );
+        let fileTruncated = raw.more === true || clipped.truncated;
+        if (raw.more === true) limitations.add("native_diff_truncated");
+        if (clipped.truncated) limitations.add("patch_limit");
+        totalPatchBytes += Buffer.byteLength(clipped.text, "utf8");
+        files.push({
+          file: this.redactVisibleText(normalized),
+          status: raw.status,
+          additions: raw.additions,
+          deletions: raw.deletions,
+          patch: clipped.text,
+          truncated: fileTruncated
+        });
+      }
+      return {
+        projectId: project.id,
+        sessionId: input.sessionId,
+        fromMessageId,
+        toMessageId,
+        context,
+        files,
+        returned: files.length,
+        truncated: limitations.size > 0,
+        omitted,
+        limitations: [...limitations]
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async readFile(input: ReadFileInput): Promise<ReadFileResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      const offsetBytes = input.offsetBytes ?? 0;
+      const maxBytes = input.maxBytes ?? DEFAULT_READ_BYTES;
+      if (
+        typeof offsetBytes !== "number" ||
+        !Number.isInteger(offsetBytes) ||
+        offsetBytes < 0 ||
+        offsetBytes > MAX_READ_OFFSET_BYTES
+      ) {
+        throw new ToolError("VALIDATION", "offsetBytes is out of range", false);
+      }
+      if (
+        typeof maxBytes !== "number" ||
+        !Number.isInteger(maxBytes) ||
+        maxBytes < 1 ||
+        maxBytes > MAX_READ_BYTES
+      ) {
+        throw new ToolError(
+          "VALIDATION",
+          `maxBytes must be an integer between 1 and ${MAX_READ_BYTES}`,
+          false
+        );
+      }
+      const { normalized, canonical } = this.resolveReadableFilePath(project, input.path);
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+
+      const initialInfo = await lstat(canonical).catch(() => null);
+      if (!initialInfo) {
+        throw new ToolError("NOT_FOUND", "File was not found in the selected project", false);
+      }
+      if (!initialInfo.isFile()) {
+        throw new ToolError("UNSUPPORTED", "Only regular text files can be read", false);
+      }
+      const totalBytes = initialInfo.size;
+      if (totalBytes > 0) {
+        await this.assertTextPrefix(canonical, totalBytes);
+      }
+      this.revalidateResolvedFile(project, normalized, canonical);
+
+      if (totalBytes === 0 || offsetBytes >= totalBytes) {
+        this.revalidateResolvedFile(project, normalized, canonical);
+        return {
+          projectId: project.id,
+          path: normalized,
+          encoding: "utf8",
+          text: "",
+          offsetBytes,
+          nextOffsetBytes: null,
+          returnedBytes: 0,
+          totalBytes,
+          truncated: false,
+          redacted: false,
+          limitation: null
+        };
+      }
+
+      const windowBytes = Math.min(totalBytes - offsetBytes, maxBytes + 6);
+      const backendRead = await this.backend(operation, (deadlineAt) =>
+        this.client.readFileRange(
+          project.directory,
+          normalized,
+          { offsetBytes, maxBytes: windowBytes },
+          { deadlineAt }
+        )
+      );
+      if (backendRead.status === 416) {
+        const latest = await lstat(canonical).catch(() => null);
+        if (latest?.isFile() && latest.size <= offsetBytes) {
+          return {
+            projectId: project.id,
+            path: normalized,
+            encoding: "utf8",
+            text: "",
+            offsetBytes,
+            nextOffsetBytes: null,
+            returnedBytes: 0,
+            totalBytes: latest.size,
+            truncated: false,
+            redacted: false,
+            limitation: null
+          };
+        }
+        throw new ToolError("PROTOCOL", "OpenCode backend returned an invalid file range", false);
+      }
+      if (backendRead.data.length > windowBytes) {
+        throw new ToolError(
+          "PROTOCOL",
+          "OpenCode backend returned more file data than requested",
+          false
+        );
+      }
+      this.revalidateResolvedFile(project, normalized, canonical);
+      const finalInfo = await lstat(canonical).catch(() => null);
+      if (
+        !finalInfo ||
+        !finalInfo.isFile() ||
+        finalInfo.size !== totalBytes
+      ) {
+        throw new ToolError("PROTOCOL", "File changed during bounded read", false);
+      }
+      const decoded = decodeUtf8Fragment(backendRead.data, offsetBytes > 0, maxBytes);
+      if (!decoded) {
+        throw new ToolError(
+          "UNSUPPORTED",
+          "Only valid UTF-8 text files can be read; binary or invalid content was rejected",
+          false
+        );
+      }
+      const visible = this.redactVisibleText(decoded.text);
+      const consumed = decoded.endIndex - decoded.startIndex;
+      const effectiveOffset = offsetBytes + decoded.startIndex;
+      const nextOffset = effectiveOffset + consumed;
+      const truncated = nextOffset < totalBytes;
+      return {
+        projectId: project.id,
+        path: normalized,
+        encoding: "utf8",
+        text: visible,
+        offsetBytes: effectiveOffset,
+        nextOffsetBytes: truncated ? nextOffset : null,
+        returnedBytes: consumed,
+        totalBytes,
+        truncated,
+        redacted: visible !== decoded.text,
+        limitation: truncated ? "fragment_truncated" : null
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async findFiles(input: FindFilesInput): Promise<FindFilesResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      if (
+        typeof input.query !== "string" ||
+        input.query.trim().length === 0 ||
+        input.query.length > MAX_FIND_QUERY_LENGTH ||
+        /[\u0000-\u001f\u007f]/.test(input.query)
+      ) {
+        throw new ToolError(
+          "VALIDATION",
+          `query must be 1-${MAX_FIND_QUERY_LENGTH} printable characters`,
+          false
+        );
+      }
+      const query = input.query.trim();
+      if (input.type !== undefined && input.type !== "file" && input.type !== "directory") {
+        throw new ToolError("VALIDATION", "type must be file or directory", false);
+      }
+      const limit = input.limit ?? DEFAULT_FIND_LIMIT;
+      if (
+        typeof limit !== "number" ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_FIND_LIMIT
+      ) {
+        throw new ToolError(
+          "VALIDATION",
+          `limit must be an integer between 1 and ${MAX_FIND_LIMIT}`,
+          false
+        );
+      }
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      const outcome = await findProjectFiles(this.registry, project, {
+        query,
+        ...(input.type !== undefined ? { type: input.type } : {}),
+        limit,
+        now: this.now
+      });
+      const results = outcome.results.map((entry) => ({
+        path: this.redactVisibleText(entry.path),
+        type: entry.type
+      }));
+      return {
+        projectId: project.id,
+        query: this.redactVisibleText(query),
+        type: input.type ?? null,
+        limit,
+        results,
+        returned: results.length,
+        truncated: outcome.truncated,
+        omittedSensitive: outcome.omittedSensitive,
+        omittedUnsafe: outcome.omittedUnsafe,
+        limitations: outcome.limitations
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
+  async getVcsStatus(input: VcsStatusInput): Promise<VcsStatusResult> {
+    try {
+      const project = this.verifiedProject(input.projectId);
+      const operation = this.startOperation();
+      await this.ensureCompatible(operation);
+      const infoResponse = await this.backend(operation, (deadlineAt) =>
+        this.client.getVcsInfo(project.directory, { deadlineAt })
+      );
+      this.assertBackendLocation(project, infoResponse.locationDirectory);
+      const statusResponse = await this.backend(operation, (deadlineAt) =>
+        this.client.getVcsStatus(project.directory, { deadlineAt })
+      );
+      this.assertBackendLocation(project, statusResponse.locationDirectory);
+
+      let local;
+      try {
+        local = await readGitStatus(project.directory);
+      } catch (error) {
+        const code =
+          typeof error === "object" && error && "toolCode" in error
+            ? (error as { toolCode?: unknown }).toolCode
+            : undefined;
+        if (
+          code === "UNSUPPORTED" ||
+          code === "TIMEOUT_OR_UNKNOWN" ||
+          code === "UPSTREAM_UNAVAILABLE"
+        ) {
+          throw new ToolError(
+            code,
+            code === "UNSUPPORTED"
+              ? "Git executable is not available"
+              : code === "TIMEOUT_OR_UNKNOWN"
+                ? "Git status timed out"
+                : "Git status failed",
+            code !== "UNSUPPORTED"
+          );
+        }
+        throw error;
+      }
+      if (!local.isGitRepo) {
+        return {
+          projectId: project.id,
+          isGitRepo: false,
+          provider: null,
+          branch: { current: null, default: null },
+          files: [],
+          returned: 0,
+          truncated: false,
+          omittedSensitive: 0,
+          omittedUnsafe: 0,
+          omittedLimit: 0,
+          limitations: local.limitations
+        };
+      }
+
+      const nativeStats = new Map<
+        string,
+        { additions: number; deletions: number; status: string }
+      >();
+      for (const item of statusResponse.files) {
+        nativeStats.set(normalisePath(item.file), item);
+      }
+      const files: PublicVcsFile[] = [];
+      const limitations = new Set(local.limitations);
+      let omittedSensitive = 0;
+      let omittedUnsafe = 0;
+      let omittedLimit = 0;
+      let truncated = local.truncated;
+      for (const entry of local.files) {
+        if (files.length >= MAX_VCS_FILES) {
+          omittedLimit += 1;
+          truncated = true;
+          limitations.add("file_limit");
+          continue;
+        }
+        let normalized: string;
+        try {
+          normalized = normalizeProjectRelativePath(entry.file);
+        } catch {
+          omittedUnsafe += 1;
+          truncated = true;
+          limitations.add("unsafe_paths_omitted");
+          continue;
+        }
+        if (this.registry.isReadDenied(project.id, normalized)) {
+          omittedSensitive += 1;
+          truncated = true;
+          limitations.add("sensitive_paths_omitted");
+          continue;
+        }
+        try {
+          this.registry.resolveRelativePath(project.id, normalized);
+        } catch {
+          omittedUnsafe += 1;
+          truncated = true;
+          limitations.add("unsafe_paths_omitted");
+          continue;
+        }
+        const stats = nativeStats.get(normalized);
+        if (!stats) limitations.add("native_vcs_stats_incomplete");
+        files.push({
+          file: this.redactVisibleText(normalized),
+          status: entry.status,
+          additions: stats ? stats.additions : null,
+          deletions: stats ? stats.deletions : null,
+          staged: entry.staged,
+          unstaged: entry.unstaged,
+          untracked: entry.untracked
+        });
+      }
+      const nativeBranch = infoResponse.info.branch;
+      const currentBranch =
+        local.branch === null
+          ? null
+          : this.safeDisplayText(local.branch, 128);
+      const defaultBranch =
+        typeof nativeBranch.default === "string" && nativeBranch.default.length > 0
+          ? this.safeDisplayText(nativeBranch.default, 128)
+          : null;
+      return {
+        projectId: project.id,
+        isGitRepo: true,
+        provider:
+          typeof infoResponse.info.provider === "string" &&
+          infoResponse.info.provider.length > 0
+            ? this.safeDisplayText(infoResponse.info.provider, 64)
+            : "git",
+        branch: { current: currentBranch, default: defaultBranch },
+        files,
+        returned: files.length,
+        truncated,
+        omittedSensitive,
+        omittedUnsafe,
+        omittedLimit,
+        limitations: [...limitations]
+      };
+    } catch (error) {
+      throw mapClientError(error);
+    }
+  }
+
   private startOperation(): OperationContext {
     return {
       deadlineAt: this.now() + this.operationDeadlineMs,
@@ -2284,6 +2873,112 @@ export class SessionAccessor {
       forms.push(publicItem);
     }
     return { forms, truncated };
+  }
+
+  private validateMessageIdField(value: unknown, field: string): string {
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      value.length > MAX_MESSAGE_ID_LENGTH ||
+      !MESSAGE_ID_PATTERN.test(value)
+    ) {
+      throw new ToolError("VALIDATION", `${field} must be a valid messageId`, false);
+    }
+    return value;
+  }
+
+  private resolveReadableFilePath(
+    project: ProjectConfig,
+    rawPath: unknown
+  ): { normalized: string; canonical: string } {
+    let normalized: string;
+    try {
+      normalized = normalizeProjectRelativePath(rawPath);
+    } catch {
+      throw new ToolError("SCOPE", "Invalid or unsafe project-relative path", false);
+    }
+    if (this.registry.isReadDenied(project.id, normalized)) {
+      throw new ToolError("SCOPE", "Path is blocked by the project read policy", false);
+    }
+    let canonical: string;
+    try {
+      canonical = this.registry.resolveRelativePath(project.id, normalized);
+    } catch {
+      throw new ToolError(
+        "SCOPE",
+        "Path is outside or unsafe for the selected project",
+        false
+      );
+    }
+    return { normalized, canonical };
+  }
+
+  private revalidateResolvedFile(
+    project: ProjectConfig,
+    normalized: string,
+    expectedCanonical: string
+  ): void {
+    let current: string;
+    try {
+      current = this.registry.resolveRelativePath(project.id, normalized);
+    } catch {
+      throw new ToolError(
+        "SCOPE",
+        "Resolved path is no longer safe for the selected project",
+        false
+      );
+    }
+    if (projectPathKey(current) !== projectPathKey(expectedCanonical)) {
+      throw new ToolError("SCOPE", "Resolved path changed during file read", false);
+    }
+  }
+
+  private async assertTextPrefix(canonical: string, totalBytes: number): Promise<void> {
+    const length = Math.min(totalBytes, READ_PREFIX_SNIFF_BYTES);
+    if (length <= 0) return;
+    let handle;
+    try {
+      handle = await open(canonical, "r");
+      const info = await handle.stat();
+      if (!info.isFile()) {
+        throw new ToolError("UNSUPPORTED", "Only regular text files can be read", false);
+      }
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, 0);
+      if (bytesRead !== length) {
+        throw new ToolError("PROTOCOL", "File changed during bounded read", false);
+      }
+      if (!isPlausibleUtf8Prefix(buffer, length < totalBytes)) {
+        throw new ToolError(
+          "UNSUPPORTED",
+          "Only valid UTF-8 text files can be read; binary or invalid content was rejected",
+          false
+        );
+      }
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  private assertBackendLocation(project: ProjectConfig, directory: string): void {
+    let canonical: string;
+    try {
+      canonical = realpathSync(directory);
+      if (!statSync(canonical).isDirectory()) throw new Error("not a directory");
+    } catch {
+      throw new ToolError(
+        "PROTOCOL",
+        "OpenCode backend returned an invalid VCS location",
+        false
+      );
+    }
+    if (projectPathKey(canonical) !== projectPathKey(project.directory)) {
+      throw new ToolError(
+        "SCOPE",
+        "OpenCode backend returned a VCS location outside the selected project",
+        false
+      );
+    }
   }
 
   private validateSessionId(sessionId: string): void {

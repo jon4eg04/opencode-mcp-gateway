@@ -2,6 +2,7 @@ import { z } from "zod/v4";
 import {
   FetchSizeLimitError,
   FetchTimeoutError,
+  FetchTransportError,
   fetchWithTimeout
 } from "../server/fetch.js";
 
@@ -506,8 +507,43 @@ const agentListEnvelopeSchema = z
   })
   .strict();
 
+const vcsInfoSchema = z
+  .object({
+    provider: z.string().optional(),
+    branch: z
+      .object({
+        current: z.string().optional(),
+        default: z.string().optional()
+      })
+      .strict()
+  })
+  .strict();
+const vcsStatusSchema = z
+  .object({
+    file: z.string(),
+    additions: z.number().int().nonnegative(),
+    deletions: z.number().int().nonnegative(),
+    status: z.enum(["added", "deleted", "modified"])
+  })
+  .strict();
+const diffEnvelopeSchema = z.object({ data: z.array(fileDiffSchema) }).strict();
+const vcsInfoEnvelopeSchema = z
+  .object({ location: locationRefSchema, data: vcsInfoSchema })
+  .strict();
+const vcsStatusEnvelopeSchema = z
+  .object({ location: locationRefSchema, data: z.array(vcsStatusSchema) })
+  .strict();
+
 export type OpencodeModelInfo = z.infer<typeof modelInfoSchema>;
 export type OpencodeAgentInfo = z.infer<typeof agentInfoSchema>;
+export type OpencodeFileDiff = z.infer<typeof fileDiffSchema>;
+export type OpencodeVcsFileStatus = z.infer<typeof vcsStatusSchema>;
+export type OpencodeVcsInfo = z.infer<typeof vcsInfoSchema>;
+export type OpencodeFileReadResult = {
+  status: 200 | 206 | 416;
+  data: Buffer;
+  contentRange: string | null;
+};
 
 export type OpencodePermissionItem = {
   id: string;
@@ -1178,6 +1214,143 @@ export class OpencodeClient {
       expectStatus: 204,
       ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {})
     });
+  }
+
+  async getSessionDiff(
+    sessionId: string,
+    options: { from?: string; to?: string; context?: number } = {},
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeFileDiff[]> {
+    const result = await this.request({
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/diff`,
+      query: {
+        from: options.from,
+        to: options.to,
+        context: options.context
+      },
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => diffEnvelopeSchema.parse(value)
+    });
+    return result.data;
+  }
+
+  async getVcsInfo(
+    directory: string,
+    context: OpencodeCallContext = {}
+  ): Promise<{ locationDirectory: string; info: OpencodeVcsInfo }> {
+    const result = await this.request({
+      method: "GET",
+      path: "/api/vcs",
+      location: directory,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => vcsInfoEnvelopeSchema.parse(value)
+    });
+    return { locationDirectory: result.location.directory, info: result.data };
+  }
+
+  async getVcsStatus(
+    directory: string,
+    context: OpencodeCallContext = {}
+  ): Promise<{ locationDirectory: string; files: OpencodeVcsFileStatus[] }> {
+    const result = await this.request({
+      method: "GET",
+      path: "/api/vcs/status",
+      location: directory,
+      expectStatus: 200,
+      ...(context.deadlineAt !== undefined ? { deadlineAt: context.deadlineAt } : {}),
+      decode: (value) => vcsStatusEnvelopeSchema.parse(value)
+    });
+    return { locationDirectory: result.location.directory, files: result.data };
+  }
+
+  async readFileRange(
+    directory: string,
+    relativePath: string,
+    options: { offsetBytes: number; maxBytes: number },
+    context: OpencodeCallContext = {}
+  ): Promise<OpencodeFileReadResult> {
+    const encoded = relativePath
+      .split("/")
+      .map((segment) => encodeURIComponent(segment))
+      .join("/");
+    const path = `/api/fs/read/${encoded}`;
+    validatePath(path);
+    const url = new URL(`${this.baseUrl}${path}`);
+    if (url.pathname !== path) {
+      throw clientError(
+        "VALIDATION",
+        "OpenCode file read path was altered by URL normalization"
+      );
+    }
+    url.searchParams.set("location[directory]", directory);
+    const headers: Record<string, string> = {
+      Accept: "*/*",
+      Range: `bytes=${options.offsetBytes}-${options.offsetBytes + options.maxBytes - 1}`
+    };
+    if (this.password) {
+      const basic = Buffer.from(`${this.username}:${this.password}`, "utf8").toString(
+        "base64"
+      );
+      headers.Authorization = `Basic ${basic}`;
+    }
+    let timeoutMs = this.timeoutMs;
+    if (context.deadlineAt !== undefined) {
+      const remaining = context.deadlineAt - Date.now();
+      if (remaining <= 0) {
+        throw clientError("TIMEOUT_OR_UNKNOWN", "OpenCode backend request timed out", {
+          retryable: true
+        });
+      }
+      timeoutMs = Math.min(timeoutMs, remaining);
+    }
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(
+        url.toString(),
+        { method: "GET", headers, redirect: "manual" },
+        timeoutMs,
+        Math.min(this.maxResponseBytes, options.maxBytes + 16),
+        this.fetchImpl
+      );
+    } catch (error) {
+      if (error instanceof FetchTimeoutError) {
+        throw clientError("TIMEOUT_OR_UNKNOWN", "OpenCode backend request timed out", {
+          retryable: true
+        });
+      }
+      if (error instanceof FetchSizeLimitError) {
+        throw clientError("PROTOCOL", OPENCODE_RESPONSE_TOO_LARGE_MESSAGE);
+      }
+      if (error instanceof FetchTransportError || error instanceof Error) {
+        throw clientError("UPSTREAM_UNAVAILABLE", "OpenCode backend is unavailable", {
+          retryable: true
+        });
+      }
+      throw clientError("UPSTREAM_UNAVAILABLE", "OpenCode backend is unavailable", {
+        retryable: true
+      });
+    }
+    if (response.status >= 300 && response.status < 400) {
+      throw clientError("PROTOCOL", "OpenCode backend redirects are not allowed", {
+        httpStatus: response.status
+      });
+    }
+    if (response.status === 416) {
+      await response.body?.cancel().catch(() => undefined);
+      return { status: 416, data: Buffer.alloc(0), contentRange: null };
+    }
+    if (response.status !== 200 && response.status !== 206) {
+      throw errorForStatus(response.status);
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    return {
+      status: response.status,
+      data: buffer,
+      contentRange: response.headers.get("content-range")
+    };
   }
 
   async interruptSession(

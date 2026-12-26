@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { loadFixture } from "./opencode-v2-mock.js";
 
 export type BackendSession = {
@@ -60,6 +62,7 @@ export type RecordedBackendRequest = {
   query: Record<string, string>;
   authorization: string | undefined;
   body: unknown;
+  range?: string | null;
 };
 
 type NativeCursorState = {
@@ -108,6 +111,17 @@ type Behavior = {
     query: Record<string, string>
   ) => void;
   failInterruptStatus?: number;
+  failDiffStatus?: number;
+  failFsReadStatus?: number;
+  failVcsInfoStatus?: number;
+  failVcsStatusStatus?: number;
+  ignoreFsRange?: boolean;
+  vcsLocationOverride?: string;
+  onFsRead?: (
+    relativePath: string,
+    absolutePath: string,
+    location: string
+  ) => void | Promise<void>;
 };
 
 export type SessionBackendOptions = {
@@ -135,11 +149,17 @@ export type SessionBackend = {
   activeSessions: Set<string>;
   permissions: Map<string, unknown[]>;
   forms: Map<string, unknown[]>;
+  diffBySession: Map<string, Array<Record<string, unknown>>>;
+  vcsInfo: Map<string, Record<string, unknown>>;
+  vcsFiles: Map<string, Array<Record<string, unknown>>>;
   requests: RecordedBackendRequest[];
   behavior: Behavior;
   seedSession: (session: Partial<BackendSession> & { id: string; directory: string }) => BackendSession;
   seedModel: (model: Record<string, any>) => void;
   seedAgent: (agent: Record<string, any>) => void;
+  seedDiff: (sessionId: string, files: Array<Record<string, unknown>>) => void;
+  seedVcsInfo: (directory: string, info: Record<string, unknown>) => void;
+  seedVcsStatus: (directory: string, files: Array<Record<string, unknown>>) => void;
   seedLocationSwitches: (sessionId: string, events: LocationSwitchEvent[]) => void;
   seedHistoryMessage: (sessionId: string, message: BackendMessage) => void;
   seedInboxItem: (sessionId: string, item: BackendInboxUserItem) => void;
@@ -317,6 +337,9 @@ export async function startSessionBackend(
   const activeSessions = new Set<string>();
   const permissions = new Map<string, unknown[]>();
   const forms = new Map<string, unknown[]>();
+  const diffBySession = new Map<string, Array<Record<string, unknown>>>();
+  const vcsInfo = new Map<string, Record<string, unknown>>();
+  const vcsFiles = new Map<string, Array<Record<string, unknown>>>();
   const userRecords = new Map<string, BackendUserRecord>();
   const nativeCursors = new Map<string, NativeCursorState>();
   const messageCursors = new Map<string, MessageCursorState>();
@@ -442,7 +465,14 @@ export async function startSessionBackend(
         return;
       }
     }
-    requests.push({ method, pathname, query, authorization, body });
+    requests.push({
+      method,
+      pathname,
+      query,
+      authorization,
+      body,
+      range: typeof req.headers.range === "string" ? req.headers.range : null
+    });
     behavior.onRequest?.(method, pathname, query);
 
     if (authorization !== expectedAuth) {
@@ -903,6 +933,144 @@ export async function startSessionBackend(
       return;
     }
 
+    const diffRoute = pathname.match(/^\/api\/session\/([^/]+)\/diff$/);
+    if (method === "GET" && diffRoute) {
+      if (behavior.failDiffStatus) {
+        sendJson(res, behavior.failDiffStatus, { error: "diff_failed" });
+        return;
+      }
+      const sessionId = decodeURIComponent(diffRoute[1] ?? "");
+      if (!sessions.some((item) => item.id === sessionId)) {
+        sendJson(res, 404, { error: "session_not_found" });
+        return;
+      }
+      const history = historyMessages.get(sessionId) ?? [];
+      for (const field of ["from", "to"] as const) {
+        const messageId = query[field];
+        if (
+          messageId &&
+          !history.some((message) => message.id === messageId && message.type === "user")
+        ) {
+          sendJson(res, 404, { error: "message_not_found" });
+          return;
+        }
+      }
+      sendJson(res, 200, {
+        data: structuredClone(diffBySession.get(sessionId) ?? [])
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/vcs") {
+      if (behavior.failVcsInfoStatus) {
+        sendJson(res, behavior.failVcsInfoStatus, { error: "vcs_info_failed" });
+        return;
+      }
+      const directory =
+        behavior.vcsLocationOverride ??
+        query["location[directory]"] ??
+        projectDirectoryFallback();
+      sendJson(res, 200, {
+        location: { directory },
+        data: structuredClone(
+          vcsInfo.get(query["location[directory]"] ?? directory) ?? {
+            provider: "git",
+            branch: { current: "main", default: "main" }
+          }
+        )
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/vcs/status") {
+      if (behavior.failVcsStatusStatus) {
+        sendJson(res, behavior.failVcsStatusStatus, { error: "vcs_status_failed" });
+        return;
+      }
+      const directory =
+        behavior.vcsLocationOverride ??
+        query["location[directory]"] ??
+        projectDirectoryFallback();
+      sendJson(res, 200, {
+        location: { directory },
+        data: structuredClone(vcsFiles.get(query["location[directory]"] ?? directory) ?? [])
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/api/fs/read/")) {
+      if (behavior.failFsReadStatus) {
+        sendJson(res, behavior.failFsReadStatus, { error: "fs_read_failed" });
+        return;
+      }
+      const rawPath = pathname.slice("/api/fs/read/".length);
+      let relativePath: string;
+      try {
+        relativePath = decodeURIComponent(rawPath);
+      } catch {
+        sendJson(res, 400, { error: "invalid_path" });
+        return;
+      }
+      const location =
+        query["location[directory]"] ?? projectDirectoryFallback();
+      const absolute = resolve(location, relativePath);
+      const relCheck = relative(location, absolute);
+      if (
+        !relativePath ||
+        relCheck === "" ||
+        relCheck === ".." ||
+        relCheck.startsWith(`..${sep}`) ||
+        isAbsolute(relCheck)
+      ) {
+        sendJson(res, 404, { error: "file_not_found" });
+        return;
+      }
+      let content: Buffer;
+      try {
+        content = await readFile(absolute);
+      } catch {
+        sendJson(res, 404, { error: "file_not_found" });
+        return;
+      }
+      await behavior.onFsRead?.(relativePath, absolute, location);
+      const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : null;
+      const match =
+        rangeHeader && !behavior.ignoreFsRange
+          ? /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim())
+          : null;
+      if (rangeHeader && !behavior.ignoreFsRange && !match) {
+        sendJson(res, 416, { error: "invalid_range" });
+        return;
+      }
+      if (match) {
+        const start = Number(match[1]);
+        const requestedEnd = match[2] === "" ? content.length - 1 : Number(match[2]);
+        if (start >= content.length) {
+          res.writeHead(416, {
+            "content-type": "application/json",
+            "content-range": `bytes */${content.length}`
+          });
+          res.end(JSON.stringify({ error: "range_not_satisfiable" }));
+          return;
+        }
+        const end = Math.min(requestedEnd, content.length - 1);
+        const sliced = content.subarray(start, end + 1);
+        res.writeHead(206, {
+          "content-type": "application/octet-stream",
+          "content-length": String(sliced.length),
+          "content-range": `bytes ${start}-${end}/${content.length}`
+        });
+        res.end(sliced);
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": String(content.length)
+      });
+      res.end(content);
+      return;
+    }
+
     sendJson(res, 404, { error: "not_found" });
   });
 
@@ -924,6 +1092,9 @@ export async function startSessionBackend(
     activeSessions,
     permissions,
     forms,
+    diffBySession,
+    vcsInfo,
+    vcsFiles,
     requests,
     behavior,
     seedSession,
@@ -939,6 +1110,15 @@ export async function startSessionBackend(
       const existing = agents.findIndex((item) => item.id === agent.id);
       if (existing >= 0) agents[existing] = structuredClone(agent);
       else agents.push(structuredClone(agent));
+    },
+    seedDiff: (sessionId, files) => {
+      diffBySession.set(sessionId, structuredClone(files));
+    },
+    seedVcsInfo: (directory, info) => {
+      vcsInfo.set(directory, structuredClone(info));
+    },
+    seedVcsStatus: (directory, files) => {
+      vcsFiles.set(directory, structuredClone(files));
     },
     seedLocationSwitches: (sessionId, events) => {
       locationSwitches.set(

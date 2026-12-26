@@ -69,7 +69,8 @@ const projectSchema = z
     name: z.string(),
     directory: z.string(),
     allowedSessionIds: z.array(z.string()).optional(),
-    permissions: z.array(projectPermissionRuleSchema).optional()
+    permissions: z.array(projectPermissionRuleSchema).optional(),
+    readDenyPatterns: z.array(z.string()).optional()
   })
   .strict();
 
@@ -334,6 +335,17 @@ function formatZodError(error: z.ZodError): string {
     .join("; ");
 }
 
+export function parseGatewayConfigObject(value: unknown): z.infer<typeof fileSchema> {
+  try {
+    return fileSchema.parse(value);
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      throw new UserError(`Invalid configuration: ${formatZodError(error)}`);
+    }
+    throw error;
+  }
+}
+
 export function loadConfig(argv: string[] = process.argv.slice(2)): GatewayConfig {
   const env = process.env;
   assertNoLegacyEnvironment(env);
@@ -353,15 +365,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): GatewayConfi
   } catch {
     throw new UserError(`Configuration file is not valid JSON: ${configPath}`);
   }
-  let raw: z.infer<typeof fileSchema>;
-  try {
-    raw = fileSchema.parse(parsedJson);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      throw new UserError(`Invalid configuration: ${formatZodError(error)}`);
-    }
-    throw error;
-  }
+  const raw = parseGatewayConfigObject(parsedJson);
 
   const host = cli.host ?? env.OPENCODE_GATEWAY_HOST?.trim() ?? raw.server?.host ?? "127.0.0.1";
   if (!host) throw new UserError("Server host must not be empty");
