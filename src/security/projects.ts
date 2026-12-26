@@ -1,5 +1,5 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { UserError } from "../errors.js";
 import {
   isReadDeniedPath,
@@ -33,6 +33,13 @@ export type ProjectSummary = {
   id: string;
   name: string;
   available: boolean;
+};
+
+export type ResolvedRelativePath = {
+  canonical: string;
+  normalized: string;
+  canonicalRelative: string;
+  blockedByPolicy: boolean;
 };
 
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -197,9 +204,31 @@ export class ProjectRegistry {
   }
 
   resolveRelativePath(projectId: string, relativePath: string): string {
+    return this.resolveRelativePathDetailed(projectId, relativePath).canonical;
+  }
+
+  resolveRelativePathDetailed(
+    projectId: string,
+    relativePath: string
+  ): ResolvedRelativePath {
     const project = this.getVerified(projectId);
     const normalizedPath = normalizeProjectRelativePath(relativePath);
-    const segments = normalizedPath.split("/");
+    const patterns = project.readDenyPatterns ?? [];
+
+    let blockedByPolicy = false;
+    const checkRelative = (candidate: string): void => {
+      if (blockedByPolicy || candidate.length === 0) return;
+      let prefix = "";
+      for (const segment of candidate.split("/")) {
+        if (segment.length === 0) continue;
+        prefix = prefix.length === 0 ? segment : `${prefix}/${segment}`;
+        if (isReadDeniedPath(prefix, patterns)) {
+          blockedByPolicy = true;
+          return;
+        }
+      }
+    };
+    checkRelative(normalizedPath);
 
     let projectRoot: string;
     try {
@@ -236,18 +265,26 @@ export class ProjectRegistry {
         }
       }
     };
+    const relativePortable = (absolutePath: string): string =>
+      relative(projectRoot, absolutePath).replace(/\\/g, "/");
+    const recordAbsolute = (absolutePath: string): void => {
+      const rel = relativePortable(absolutePath);
+      if (rel.length > 0 && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) {
+        checkRelative(rel);
+      }
+    };
 
+    const queue = normalizedPath.split("/");
     let current = projectRoot;
     const missing: string[] = [];
     let missingStarted = false;
+    let symlinkExpansions = 0;
 
-    for (const segment of segments) {
-      if (missingStarted) {
-        missing.push(segment);
-        continue;
-      }
+    while (queue.length > 0 && !missingStarted) {
+      const segment = queue.shift()!;
       const next = resolve(current, segment);
       assertOwnedTarget(next);
+      recordAbsolute(next);
       let info;
       try {
         info = lstatSync(next);
@@ -263,19 +300,50 @@ export class ProjectRegistry {
         }
         throw new UserError("Path component cannot be inspected safely");
       }
-
       if (info.isSymbolicLink()) {
-        let resolved: string;
+        symlinkExpansions += 1;
+        if (symlinkExpansions > 40) {
+          throw new UserError("Path contains too many linked components");
+        }
+        let rawTarget: string;
         try {
-          resolved = realpathSync(next);
+          rawTarget = String(readlinkSync(next));
         } catch {
           throw new UserError("Path contains an unresolvable link");
         }
-        assertOwnedTarget(resolved);
-        current = resolved;
-      } else {
-        current = next;
+        const cleanTarget =
+          rawTarget.startsWith("\\\\?\\") ? rawTarget.slice(4) : rawTarget;
+        const targetAbsolute = isAbsolute(cleanTarget)
+          ? resolve(cleanTarget)
+          : resolve(dirname(next), cleanTarget);
+        assertOwnedTarget(targetAbsolute);
+        recordAbsolute(targetAbsolute);
+        let resolvedTarget: string;
+        try {
+          resolvedTarget = realpathSync(targetAbsolute);
+        } catch {
+          throw new UserError("Path contains an unresolvable link");
+        }
+        assertOwnedTarget(resolvedTarget);
+        recordAbsolute(resolvedTarget);
+        const targetRelative = relativePortable(targetAbsolute);
+        if (
+          targetRelative.length === 0 ||
+          targetRelative === ".." ||
+          targetRelative.startsWith("../") ||
+          isAbsolute(targetRelative)
+        ) {
+          throw new UserError("Resolved path escapes the selected project");
+        }
+        checkRelative(targetRelative);
+        const targetSegments = targetRelative
+          .split("/")
+          .filter((part) => part.length > 0);
+        current = projectRoot;
+        queue.unshift(...targetSegments);
+        continue;
       }
+      current = next;
     }
 
     if (missingStarted) {
@@ -286,9 +354,16 @@ export class ProjectRegistry {
         throw new UserError("Resolved path cannot be canonicalized");
       }
       assertOwnedTarget(canonicalParent);
+      recordAbsolute(canonicalParent);
       const target = resolve(canonicalParent, ...missing);
       assertOwnedTarget(target);
-      return target;
+      recordAbsolute(target);
+      return {
+        canonical: target,
+        normalized: normalizedPath,
+        canonicalRelative: relativePortable(target),
+        blockedByPolicy
+      };
     }
 
     let canonicalTarget: string;
@@ -298,7 +373,13 @@ export class ProjectRegistry {
       throw new UserError("Resolved path cannot be canonicalized");
     }
     assertOwnedTarget(canonicalTarget);
-    return canonicalTarget;
+    recordAbsolute(canonicalTarget);
+    return {
+      canonical: canonicalTarget,
+      normalized: normalizedPath,
+      canonicalRelative: relativePortable(canonicalTarget),
+      blockedByPolicy
+    };
   }
 }
 

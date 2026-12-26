@@ -1,4 +1,13 @@
 import { spawn } from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  statSync
+} from "node:fs";
+import { opendir } from "node:fs/promises";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { normalisePath } from "./path-utils.js";
 
 export type GitFileState = {
@@ -17,6 +26,16 @@ export type GitStatusOutcome = {
   limitations: string[];
 };
 
+type GitSafetyInspection =
+  | { isGitRepo: false }
+  | { isGitRepo: true; safe: false; limitation: string }
+  | {
+      isGitRepo: true;
+      safe: true;
+      gitDir: string;
+      commonDir: string;
+    };
+
 type GitRunResult = {
   exitCode: number | null;
   stdout: string;
@@ -27,7 +46,413 @@ type GitRunResult = {
 };
 
 const GIT_TIMEOUT_MS = 10_000;
-const GIT_MAX_OUTPUT_BYTES = 256 * 1024;
+const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
+const GIT_OUTPUT_BYTES = 256 * 1024;
+const GIT_CONFIG_MAX_BYTES = 128 * 1024;
+const GIT_ATTRIBUTES_MAX_BYTES = 64 * 1024;
+const GIT_SAFETY_SCAN_MAX_VISITED = 10_000;
+const GIT_SAFETY_SCAN_TIME_MS = 1_500;
+const GIT_SAFETY_SCAN_MAX_DEPTH = 16;
+
+const UNSAFE_CONFIG_SECTIONS = new Set([
+  "filter",
+  "include",
+  "includeif",
+  "diff",
+  "difftool",
+  "merge",
+  "mergetool",
+  "submodule",
+  "alias",
+  "credential",
+  "gpg",
+  "sendemail",
+  "pager"
+]);
+
+const SAFE_CORE_KEYS = new Set([
+  "repositoryformatversion",
+  "filemode",
+  "bare",
+  "logallrefupdates",
+  "ignorecase",
+  "precomposeunicode",
+  "autocrlf",
+  "safecrlf",
+  "eol",
+  "symlinks",
+  "longpaths",
+  "protectntfs",
+  "quotepath",
+  "trustctime",
+  "untrackedcache",
+  "fscache",
+  "bigfilethreshold",
+  "ignorestat"
+]);
+
+const UNSAFE_CORE_KEYS = new Set([
+  "fsmonitor",
+  "hookspath",
+  "sshcommand",
+  "askpass",
+  "pager",
+  "editor",
+  "attributesfile",
+  "excludesfile",
+  "gitproxy",
+  "worktree"
+]);
+
+const SAFE_ATTRIBUTE_TOKENS =
+  /^[-!]?(filter|diff|merge|working-tree-encoding)(=|$)/i;
+
+function pathKey(value: string): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+function isInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function safeConfigValue(value: string): string {
+  return value.trim().replace(/^"|"$/g, "").toLowerCase();
+}
+
+function inspectConfigText(text: string): string | null {
+  let section = "";
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      const end = line.indexOf("]");
+      if (end < 0) return "unsafe_git_configuration";
+      const header = line.slice(1, end).trim();
+      const match = /^([^\s"]+)/.exec(header);
+      if (!match) return "unsafe_git_configuration";
+      section = match[1]!.toLowerCase();
+      if (UNSAFE_CONFIG_SECTIONS.has(section)) return "unsafe_git_configuration";
+      continue;
+    }
+    if (section.length === 0) return "unsafe_git_configuration";
+    const equals = line.indexOf("=");
+    const rawKey = (equals >= 0 ? line.slice(0, equals) : line).trim();
+    const key = rawKey.replace(/^"|"$/g, "").toLowerCase();
+    const value = equals >= 0 ? safeConfigValue(line.slice(equals + 1)) : "";
+    if (section === "core") {
+      if (UNSAFE_CORE_KEYS.has(key)) {
+        if (key === "fsmonitor" && ["false", "off", "0", ""].includes(value)) continue;
+        return "unsafe_git_configuration";
+      }
+      if (!SAFE_CORE_KEYS.has(key)) return "unsafe_git_configuration";
+      continue;
+    }
+    if (section === "extensions") {
+      if (!["objectformat", "worktreeconfig", "refstorage"].includes(key)) {
+        return "unsafe_git_configuration";
+      }
+      continue;
+    }
+    if (section === "status" || section === "remote") {
+      if (
+        [
+          "fsmonitor",
+          "command",
+          "external",
+          "textconv",
+          "uploadpack",
+          "receivepack",
+          "proxy",
+          "promisor",
+          "partialclonefilter",
+          "submodulesummary"
+        ].includes(key)
+      ) {
+        return "unsafe_git_configuration";
+      }
+    }
+  }
+  return null;
+}
+
+function inspectAttributesText(text: string): string | null {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const withoutComment = rawLine.replace(/#.*$/, "").trim();
+    if (withoutComment.length === 0) continue;
+    const tokens = withoutComment.split(/\s+/);
+    for (const token of tokens.slice(1)) {
+      if (SAFE_ATTRIBUTE_TOKENS.test(token)) return "unsafe_git_attributes";
+    }
+  }
+  return null;
+}
+
+function readSmallRegularFileSync(
+  path: string,
+  maxBytes: number
+): { ok: true; text: string } | { ok: false; missing: boolean } {
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") return { ok: false, missing: true };
+    return { ok: false, missing: false };
+  }
+  if (info.isSymbolicLink() || !info.isFile() || info.size > maxBytes) {
+    return { ok: false, missing: false };
+  }
+  try {
+    return { ok: true, text: readFileSync(path, "utf8") };
+  } catch {
+    return { ok: false, missing: false };
+  }
+}
+
+async function inspectGitSafety(projectDir: string): Promise<GitSafetyInspection> {
+  let projectRoot: string;
+  try {
+    projectRoot = realpathSync(projectDir);
+  } catch {
+    return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+  }
+  const dotGit = join(projectRoot, ".git");
+  let dotInfo;
+  try {
+    dotInfo = lstatSync(dotGit);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") return { isGitRepo: false };
+    return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+  }
+  let gitDir: string;
+  if (dotInfo.isSymbolicLink()) {
+    return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+  }
+  if (dotInfo.isDirectory()) {
+    try {
+      gitDir = realpathSync(dotGit);
+    } catch {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+  } else if (dotInfo.isFile()) {
+    const pointer = readSmallRegularFileSync(dotGit, 4096);
+    if (!pointer.ok) {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(pointer.text);
+    if (!match) {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+    const raw = match[1]!;
+    const target = isAbsolute(raw) ? resolve(raw) : resolve(projectRoot, raw);
+    try {
+      if (!statSync(target).isDirectory()) {
+        return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+      }
+      gitDir = realpathSync(target);
+    } catch {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+  } else {
+    return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+  }
+
+  let commonDir = gitDir;
+  const commonDirFile = join(gitDir, "commondir");
+  if (existsSync(commonDirFile)) {
+    const contents = readSmallRegularFileSync(commonDirFile, 4096);
+    if (!contents.ok) {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+    const raw = contents.text.trim();
+    if (raw.length === 0) {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+    const target = isAbsolute(raw) ? resolve(raw) : resolve(gitDir, raw);
+    try {
+      if (!statSync(target).isDirectory()) {
+        return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+      }
+      commonDir = realpathSync(target);
+    } catch {
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_metadata" };
+    }
+  }
+
+  const configFiles = [
+    join(commonDir, "config"),
+    join(gitDir, "config.worktree")
+  ];
+  for (const configFile of configFiles) {
+    const config = readSmallRegularFileSync(configFile, GIT_CONFIG_MAX_BYTES);
+    if (!config.ok) {
+      if (config.missing) continue;
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_configuration" };
+    }
+    const reason = inspectConfigText(config.text);
+    if (reason) return { isGitRepo: true, safe: false, limitation: reason };
+  }
+
+  const explicitAttributeFiles = [
+    join(projectRoot, ".gitattributes"),
+    join(gitDir, "info", "attributes"),
+    join(commonDir, "info", "attributes")
+  ];
+  for (const attributeFile of explicitAttributeFiles) {
+    const result = readSmallRegularFileSync(attributeFile, GIT_ATTRIBUTES_MAX_BYTES);
+    if (!result.ok) {
+      if (result.missing) continue;
+      return { isGitRepo: true, safe: false, limitation: "unsafe_git_attributes" };
+    }
+    const reason = inspectAttributesText(result.text);
+    if (reason) return { isGitRepo: true, safe: false, limitation: reason };
+  }
+
+  const startedAt = Date.now();
+  let visited = 0;
+  let scanIncomplete = false;
+  let safetyFailure: string | null = null;
+  async function scanTree(relativeDir: string, depth: number): Promise<void> {
+    if (scanIncomplete || safetyFailure) return;
+    if (depth > GIT_SAFETY_SCAN_MAX_DEPTH) {
+      scanIncomplete = true;
+      return;
+    }
+    let directory;
+    try {
+      directory = await opendir(
+        relativeDir.length === 0 ? projectRoot : join(projectRoot, relativeDir)
+      );
+    } catch {
+      scanIncomplete = true;
+      return;
+    }
+    try {
+      for await (const entry of directory) {
+        if (Date.now() - startedAt > GIT_SAFETY_SCAN_TIME_MS) {
+          scanIncomplete = true;
+          break;
+        }
+        if (visited >= GIT_SAFETY_SCAN_MAX_VISITED) {
+          scanIncomplete = true;
+          break;
+        }
+        visited += 1;
+        const relativePath =
+          relativeDir.length === 0 ? entry.name : `${relativeDir}/${entry.name}`;
+        if (entry.name === ".git") {
+          if (relativeDir.length > 0) {
+            safetyFailure = "nested_git_repository_unsupported";
+            return;
+          }
+          continue;
+        }
+        if (entry.isSymbolicLink()) {
+          if (entry.name === ".gitattributes" || entry.name === ".gitmodules") {
+            safetyFailure = "unsafe_git_attributes";
+            return;
+          }
+          continue;
+        }
+        if (entry.name === ".gitmodules") {
+          safetyFailure = "submodules_not_supported";
+          return;
+        }
+        if (entry.isFile() && entry.name === ".gitattributes") {
+          const result = readSmallRegularFileSync(
+            join(projectRoot, relativePath),
+            GIT_ATTRIBUTES_MAX_BYTES
+          );
+          if (!result.ok) {
+            safetyFailure = "unsafe_git_attributes";
+            return;
+          }
+          if (inspectAttributesText(result.text)) {
+            safetyFailure = "unsafe_git_attributes";
+            return;
+          }
+        }
+        if (entry.isDirectory()) {
+          await scanTree(relativePath, depth + 1);
+          if (scanIncomplete || safetyFailure) return;
+        }
+      }
+    } catch {
+      scanIncomplete = true;
+    } finally {
+      await directory.close().catch(() => undefined);
+    }
+  }
+  await scanTree("", 0);
+  if (safetyFailure) {
+    return { isGitRepo: true, safe: false, limitation: safetyFailure };
+  }
+  if (scanIncomplete) {
+    return {
+      isGitRepo: true,
+      safe: false,
+      limitation: "git_safety_scan_incomplete"
+    };
+  }
+  return { isGitRepo: true, safe: true, gitDir, commonDir };
+}
+
+function resolveTrustedGitExecutable(projectDir: string): string | null {
+  let projectRoot: string;
+  try {
+    projectRoot = realpathSync(projectDir);
+  } catch {
+    projectRoot = resolve(projectDir);
+  }
+  const candidates: string[] = [];
+  const addCandidate = (candidate: string): void => {
+    if (!candidate || !isAbsolute(candidate)) return;
+    candidates.push(candidate);
+  };
+  if (process.platform === "win32") {
+    const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
+    const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+    const localAppData = process.env.LOCALAPPDATA;
+    addCandidate(join(programFiles, "Git", "cmd", "git.exe"));
+    addCandidate(join(programFiles, "Git", "bin", "git.exe"));
+    addCandidate(join(programFilesX86, "Git", "cmd", "git.exe"));
+    if (localAppData) addCandidate(join(localAppData, "Programs", "Git", "cmd", "git.exe"));
+  } else {
+    addCandidate("/usr/bin/git");
+    addCandidate("/usr/local/bin/git");
+    addCandidate("/bin/git");
+  }
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    const trimmed = entry.trim().replace(/^"|"$/g, "");
+    if (!trimmed || !isAbsolute(trimmed)) continue;
+    const directory = resolve(trimmed);
+    if (isInside(projectRoot, directory)) continue;
+    addCandidate(join(directory, process.platform === "win32" ? "git.exe" : "git"));
+  }
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = pathKey(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      const resolved = realpathSync(candidate);
+      if (isInside(projectRoot, resolved)) continue;
+      return resolved;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 function safeGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -36,10 +461,20 @@ function safeGitEnv(): NodeJS.ProcessEnv {
     env[key] = value;
   }
   env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_SYSTEM = GIT_NULL_PATH;
+  env.GIT_CONFIG_GLOBAL = GIT_NULL_PATH;
+  env.GIT_ATTR_NOSYSTEM = "1";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.LC_ALL = "C";
   return env;
 }
 
-function runGit(args: readonly string[], cwd: string): Promise<GitRunResult> {
+function runGit(
+  executable: string,
+  args: readonly string[],
+  cwd: string
+): Promise<GitRunResult> {
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -64,11 +499,12 @@ function runGit(args: readonly string[], cwd: string): Promise<GitRunResult> {
     };
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn("git", args, {
+      child = spawn(executable, args, {
         cwd,
         env: safeGitEnv(),
         stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
+        windowsHide: true,
+        shell: false
       });
     } catch (error) {
       spawnErrorCode =
@@ -87,11 +523,11 @@ function runGit(args: readonly string[], cwd: string): Promise<GitRunResult> {
       }
     }, GIT_TIMEOUT_MS);
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdoutBytes >= GIT_MAX_OUTPUT_BYTES) {
+      if (stdoutBytes >= GIT_OUTPUT_BYTES) {
         truncatedOutput = true;
         return;
       }
-      const remaining = GIT_MAX_OUTPUT_BYTES - stdoutBytes;
+      const remaining = GIT_OUTPUT_BYTES - stdoutBytes;
       const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
       stdout += slice.toString("utf8");
       stdoutBytes += slice.length;
@@ -171,29 +607,70 @@ function parsePorcelain(
 }
 
 export async function readGitStatus(cwd: string): Promise<GitStatusOutcome> {
+  const safety = await inspectGitSafety(cwd);
+  if (!safety.isGitRepo) {
+    return {
+      isGitRepo: false,
+      branch: null,
+      files: [],
+      truncated: false,
+      limitations: ["not_a_git_repository"]
+    };
+  }
+  if (!safety.safe) {
+    return {
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: [safety.limitation]
+    };
+  }
+  const executable = resolveTrustedGitExecutable(cwd);
+  if (!executable) {
+    return {
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: ["trusted_git_executable_unavailable"]
+    };
+  }
   const statusArgs = [
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.untrackedCache=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    `core.attributesFile=${GIT_NULL_PATH}`,
     "status",
     "--porcelain=v1",
     "-z",
     "--branch",
-    "--untracked-files=all"
+    "--untracked-files=all",
+    "--ignore-submodules=all"
   ];
-  const result = await runGit(statusArgs, cwd);
-  if (result.spawnErrorCode === "ENOENT") {
-    throw Object.assign(new Error("Git executable is not available"), {
-      toolCode: "UNSUPPORTED"
-    });
+  const result = await runGit(executable, statusArgs, cwd);
+  if (result.spawnErrorCode) {
+    return {
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: ["trusted_git_executable_unavailable"]
+    };
   }
   if (result.timedOut) {
-    throw Object.assign(new Error("Git status timed out"), {
-      toolCode: "TIMEOUT_OR_UNKNOWN",
-      retryable: true
-    });
+    return {
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: ["git_status_timeout"]
+    };
   }
   if (result.exitCode === 128) {
     return {
@@ -205,24 +682,35 @@ export async function readGitStatus(cwd: string): Promise<GitStatusOutcome> {
     };
   }
   if (result.exitCode !== 0 && !result.truncatedOutput) {
-    throw Object.assign(new Error("Git status failed"), {
-      toolCode: "UPSTREAM_UNAVAILABLE"
-    });
+    return {
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: ["git_status_failed"]
+    };
   }
   const prefixResult = await runGit(
+    executable,
     [
       "--no-optional-locks",
       "-c",
       "core.fsmonitor=false",
+      "-c",
+      `core.attributesFile=${GIT_NULL_PATH}`,
       "rev-parse",
       "--show-prefix"
     ],
     cwd
   );
-  if (prefixResult.exitCode !== 0) {
-    throw Object.assign(new Error("Git repository inspection failed"), {
-      toolCode: "UPSTREAM_UNAVAILABLE"
-    });
+  if (prefixResult.exitCode !== 0 || prefixResult.spawnErrorCode || prefixResult.timedOut) {
+    return {
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: ["git_status_failed"]
+    };
   }
   const prefix = normalisePath(prefixResult.stdout.trim()).replace(/\/+$/, "");
   const normalizedPrefix = prefix.length > 0 ? `${prefix}/` : "";

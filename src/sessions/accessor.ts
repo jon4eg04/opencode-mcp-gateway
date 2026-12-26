@@ -36,7 +36,6 @@ import {
 } from "./cursors.js";
 import { findProjectFiles } from "../workspace/find.js";
 import { readGitStatus } from "../workspace/git-status.js";
-import { normalisePath } from "../workspace/path-utils.js";
 import {
   decodeUtf8Fragment,
   isPlausibleUtf8Prefix
@@ -80,8 +79,13 @@ const MAX_FIND_QUERY_LENGTH = 200;
 const MAX_DIFF_FILES = 50;
 const MAX_DIFF_PATCH_BYTES = 24 * 1024;
 const MAX_DIFF_TOTAL_PATCH_BYTES = 64 * 1024;
+const MAX_DIFF_PATCH_JSON_BYTES = 24 * 1024;
+const MAX_DIFF_TOTAL_PATCH_JSON_BYTES = 64 * 1024;
+const MAX_FIND_RESULT_SERIALIZED_BYTES = 48 * 1024;
+const MAX_VCS_RESULT_SERIALIZED_BYTES = 48 * 1024;
 const MAX_DIFF_CONTEXT = 20;
 const MAX_VCS_FILES = 50;
+const MAX_SECRET_BOUNDARY_SCAN_BYTES = 4096;
 const ABORT_SCOPE_WARNING =
   "Interrupt applies only to execution owned by this OpenCode server process; work in another process, including Desktop, is not affected.";
 
@@ -570,6 +574,59 @@ function readIdleOutcome(
   return outcome === "succeeded" || outcome === "failed" || outcome === "interrupted"
     ? outcome
     : null;
+}
+
+function parseContentRangeHeader(
+  value: string | null
+): { start: number; end: number; total: number } | null {
+  if (typeof value !== "string") return null;
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(value.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    end < start ||
+    total <= end
+  ) {
+    return null;
+  }
+  return { start, end, total };
+}
+
+function jsonStringContentBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
+}
+
+function truncateJsonStringBounded(
+  text: string,
+  maxRawBytes: number,
+  maxJsonBytes: number
+): { text: string; truncated: boolean } {
+  if (
+    Buffer.byteLength(text, "utf8") <= maxRawBytes &&
+    jsonStringContentBytes(text) <= maxJsonBytes
+  ) {
+    return { text, truncated: false };
+  }
+  let rawBytes = 0;
+  let jsonBytes = 0;
+  let output = "";
+  for (const character of text) {
+    const rawSize = Buffer.byteLength(character, "utf8");
+    const jsonSize = jsonStringContentBytes(character);
+    if (rawBytes + rawSize > maxRawBytes || jsonBytes + jsonSize > maxJsonBytes) {
+      break;
+    }
+    output += character;
+    rawBytes += rawSize;
+    jsonBytes += jsonSize;
+  }
+  return { text: output, truncated: true };
 }
 
 function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
@@ -1604,6 +1661,7 @@ export class SessionAccessor {
       const omitted = { unsafe: 0, sensitive: 0, limit: 0 };
       const limitations = new Set<string>();
       let totalPatchBytes = 0;
+      let totalPatchJsonBytes = 0;
       for (const raw of rawFiles) {
         let normalized: string;
         try {
@@ -1618,11 +1676,17 @@ export class SessionAccessor {
           limitations.add("sensitive_paths_omitted");
           continue;
         }
+        let resolvedPath;
         try {
-          this.registry.resolveRelativePath(project.id, normalized);
+          resolvedPath = this.registry.resolveRelativePathDetailed(project.id, normalized);
         } catch {
           omitted.unsafe += 1;
           limitations.add("unsafe_paths_omitted");
+          continue;
+        }
+        if (resolvedPath.blockedByPolicy) {
+          omitted.sensitive += 1;
+          limitations.add("sensitive_paths_omitted");
           continue;
         }
         if (files.length >= MAX_DIFF_FILES) {
@@ -1631,20 +1695,23 @@ export class SessionAccessor {
           continue;
         }
         const remaining = MAX_DIFF_TOTAL_PATCH_BYTES - totalPatchBytes;
-        if (remaining <= 0) {
+        const remainingJson = MAX_DIFF_TOTAL_PATCH_JSON_BYTES - totalPatchJsonBytes;
+        if (remaining <= 0 || remainingJson <= 0) {
           omitted.limit += 1;
           limitations.add("patch_limit");
           continue;
         }
         const sanitized = this.redactVisibleText(raw.patch);
-        const clipped = truncateUtf8(
+        const clipped = truncateJsonStringBounded(
           sanitized,
-          Math.min(MAX_DIFF_PATCH_BYTES, remaining)
+          Math.min(MAX_DIFF_PATCH_BYTES, remaining),
+          Math.min(MAX_DIFF_PATCH_JSON_BYTES, remainingJson)
         );
         let fileTruncated = raw.more === true || clipped.truncated;
         if (raw.more === true) limitations.add("native_diff_truncated");
         if (clipped.truncated) limitations.add("patch_limit");
         totalPatchBytes += Buffer.byteLength(clipped.text, "utf8");
+        totalPatchJsonBytes += jsonStringContentBytes(clipped.text);
         files.push({
           file: this.redactVisibleText(normalized),
           status: raw.status,
@@ -1740,8 +1807,15 @@ export class SessionAccessor {
         )
       );
       if (backendRead.status === 416) {
+        this.revalidateResolvedFile(project, normalized, canonical);
         const latest = await lstat(canonical).catch(() => null);
-        if (latest?.isFile() && latest.size <= offsetBytes) {
+        if (!latest) {
+          throw new ToolError("NOT_FOUND", "File was not found in the selected project", false);
+        }
+        if (!latest.isFile()) {
+          throw new ToolError("UNSUPPORTED", "Only regular text files can be read", false);
+        }
+        if (latest.size <= offsetBytes) {
           return {
             projectId: project.id,
             path: normalized,
@@ -1758,13 +1832,35 @@ export class SessionAccessor {
         }
         throw new ToolError("PROTOCOL", "OpenCode backend returned an invalid file range", false);
       }
-      if (backendRead.data.length > windowBytes) {
+      if (backendRead.status !== 206) {
         throw new ToolError(
           "PROTOCOL",
-          "OpenCode backend returned more file data than requested",
+          "OpenCode backend did not honor the bounded file Range request",
           false
         );
       }
+      const contentRange = parseContentRangeHeader(backendRead.contentRange);
+      const expectedRangeEnd = offsetBytes + windowBytes - 1;
+      if (
+        !contentRange ||
+        contentRange.start !== offsetBytes ||
+        contentRange.end !== expectedRangeEnd ||
+        contentRange.total !== totalBytes ||
+        backendRead.data.length !== windowBytes ||
+        contentRange.end - contentRange.start + 1 !== backendRead.data.length
+      ) {
+        throw new ToolError(
+          "PROTOCOL",
+          "OpenCode backend returned a mismatched file Range response",
+          false
+        );
+      }
+      await this.assertLocalRangeMatches(
+        canonical,
+        offsetBytes,
+        totalBytes,
+        backendRead.data
+      );
       this.revalidateResolvedFile(project, normalized, canonical);
       const finalInfo = await lstat(canonical).catch(() => null);
       if (
@@ -1782,10 +1878,16 @@ export class SessionAccessor {
           false
         );
       }
-      const visible = this.redactVisibleText(decoded.text);
       const consumed = decoded.endIndex - decoded.startIndex;
       const effectiveOffset = offsetBytes + decoded.startIndex;
-      const nextOffset = effectiveOffset + consumed;
+      const nextOffset = offsetBytes + decoded.endIndex;
+      await this.assertNoSecretBoundaryCrossing(
+        canonical,
+        totalBytes,
+        effectiveOffset,
+        nextOffset
+      );
+      const visible = this.redactVisibleText(decoded.text);
       const truncated = nextOffset < totalBytes;
       return {
         projectId: project.id,
@@ -1871,40 +1973,7 @@ export class SessionAccessor {
       const project = this.verifiedProject(input.projectId);
       const operation = this.startOperation();
       await this.ensureCompatible(operation);
-      const infoResponse = await this.backend(operation, (deadlineAt) =>
-        this.client.getVcsInfo(project.directory, { deadlineAt })
-      );
-      this.assertBackendLocation(project, infoResponse.locationDirectory);
-      const statusResponse = await this.backend(operation, (deadlineAt) =>
-        this.client.getVcsStatus(project.directory, { deadlineAt })
-      );
-      this.assertBackendLocation(project, statusResponse.locationDirectory);
-
-      let local;
-      try {
-        local = await readGitStatus(project.directory);
-      } catch (error) {
-        const code =
-          typeof error === "object" && error && "toolCode" in error
-            ? (error as { toolCode?: unknown }).toolCode
-            : undefined;
-        if (
-          code === "UNSUPPORTED" ||
-          code === "TIMEOUT_OR_UNKNOWN" ||
-          code === "UPSTREAM_UNAVAILABLE"
-        ) {
-          throw new ToolError(
-            code,
-            code === "UNSUPPORTED"
-              ? "Git executable is not available"
-              : code === "TIMEOUT_OR_UNKNOWN"
-                ? "Git status timed out"
-                : "Git status failed",
-            code !== "UNSUPPORTED"
-          );
-        }
-        throw error;
-      }
+      const local = await readGitStatus(project.directory);
       if (!local.isGitRepo) {
         return {
           projectId: project.id,
@@ -1921,19 +1990,13 @@ export class SessionAccessor {
         };
       }
 
-      const nativeStats = new Map<
-        string,
-        { additions: number; deletions: number; status: string }
-      >();
-      for (const item of statusResponse.files) {
-        nativeStats.set(normalisePath(item.file), item);
-      }
       const files: PublicVcsFile[] = [];
       const limitations = new Set(local.limitations);
       let omittedSensitive = 0;
       let omittedUnsafe = 0;
       let omittedLimit = 0;
       let truncated = local.truncated;
+      let serializedResultBytes = 0;
       for (const entry of local.files) {
         if (files.length >= MAX_VCS_FILES) {
           omittedLimit += 1;
@@ -1956,44 +2019,52 @@ export class SessionAccessor {
           limitations.add("sensitive_paths_omitted");
           continue;
         }
+        let resolvedPath;
         try {
-          this.registry.resolveRelativePath(project.id, normalized);
+          resolvedPath = this.registry.resolveRelativePathDetailed(project.id, normalized);
         } catch {
           omittedUnsafe += 1;
           truncated = true;
           limitations.add("unsafe_paths_omitted");
           continue;
         }
-        const stats = nativeStats.get(normalized);
-        if (!stats) limitations.add("native_vcs_stats_incomplete");
-        files.push({
+        if (resolvedPath.blockedByPolicy) {
+          omittedSensitive += 1;
+          truncated = true;
+          limitations.add("sensitive_paths_omitted");
+          continue;
+        }
+        const publicFile: PublicVcsFile = {
           file: this.redactVisibleText(normalized),
           status: entry.status,
-          additions: stats ? stats.additions : null,
-          deletions: stats ? stats.deletions : null,
+          additions: null,
+          deletions: null,
           staged: entry.staged,
           unstaged: entry.unstaged,
           untracked: entry.untracked
-        });
+        };
+        const serializedBytes =
+          Buffer.byteLength(JSON.stringify(publicFile), "utf8") + 1;
+        if (
+          serializedResultBytes + serializedBytes >
+          MAX_VCS_RESULT_SERIALIZED_BYTES
+        ) {
+          omittedLimit += 1;
+          truncated = true;
+          limitations.add("file_size_limit");
+          continue;
+        }
+        serializedResultBytes += serializedBytes;
+        files.push(publicFile);
       }
-      const nativeBranch = infoResponse.info.branch;
+      if (files.length > 0) limitations.add("line_stats_unavailable");
       const currentBranch =
-        local.branch === null
-          ? null
-          : this.safeDisplayText(local.branch, 128);
-      const defaultBranch =
-        typeof nativeBranch.default === "string" && nativeBranch.default.length > 0
-          ? this.safeDisplayText(nativeBranch.default, 128)
-          : null;
+        local.branch === null ? null : this.safeDisplayText(local.branch, 128);
       return {
         projectId: project.id,
         isGitRepo: true,
-        provider:
-          typeof infoResponse.info.provider === "string" &&
-          infoResponse.info.provider.length > 0
-            ? this.safeDisplayText(infoResponse.info.provider, 64)
-            : "git",
-        branch: { current: currentBranch, default: defaultBranch },
+        provider: "git",
+        branch: { current: currentBranch, default: null },
         files,
         returned: files.length,
         truncated,
@@ -2897,12 +2968,9 @@ export class SessionAccessor {
     } catch {
       throw new ToolError("SCOPE", "Invalid or unsafe project-relative path", false);
     }
-    if (this.registry.isReadDenied(project.id, normalized)) {
-      throw new ToolError("SCOPE", "Path is blocked by the project read policy", false);
-    }
-    let canonical: string;
+    let resolved: ReturnType<ProjectRegistry["resolveRelativePathDetailed"]>;
     try {
-      canonical = this.registry.resolveRelativePath(project.id, normalized);
+      resolved = this.registry.resolveRelativePathDetailed(project.id, normalized);
     } catch {
       throw new ToolError(
         "SCOPE",
@@ -2910,7 +2978,10 @@ export class SessionAccessor {
         false
       );
     }
-    return { normalized, canonical };
+    if (resolved.blockedByPolicy) {
+      throw new ToolError("SCOPE", "Path is blocked by the project read policy", false);
+    }
+    return { normalized, canonical: resolved.canonical };
   }
 
   private revalidateResolvedFile(
@@ -2918,9 +2989,9 @@ export class SessionAccessor {
     normalized: string,
     expectedCanonical: string
   ): void {
-    let current: string;
+    let resolved: ReturnType<ProjectRegistry["resolveRelativePathDetailed"]>;
     try {
-      current = this.registry.resolveRelativePath(project.id, normalized);
+      resolved = this.registry.resolveRelativePathDetailed(project.id, normalized);
     } catch {
       throw new ToolError(
         "SCOPE",
@@ -2928,7 +2999,10 @@ export class SessionAccessor {
         false
       );
     }
-    if (projectPathKey(current) !== projectPathKey(expectedCanonical)) {
+    if (resolved.blockedByPolicy) {
+      throw new ToolError("SCOPE", "Resolved path is blocked by the project read policy", false);
+    }
+    if (projectPathKey(resolved.canonical) !== projectPathKey(expectedCanonical)) {
       throw new ToolError("SCOPE", "Resolved path changed during file read", false);
     }
   }
@@ -2960,24 +3034,99 @@ export class SessionAccessor {
     }
   }
 
-  private assertBackendLocation(project: ProjectConfig, directory: string): void {
-    let canonical: string;
+  private async assertLocalRangeMatches(
+    canonical: string,
+    offsetBytes: number,
+    totalBytes: number,
+    data: Buffer
+  ): Promise<void> {
+    if (data.length === 0) return;
+    let handle;
     try {
-      canonical = realpathSync(directory);
-      if (!statSync(canonical).isDirectory()) throw new Error("not a directory");
-    } catch {
-      throw new ToolError(
-        "PROTOCOL",
-        "OpenCode backend returned an invalid VCS location",
-        false
-      );
+      handle = await open(canonical, "r");
+      const info = await handle.stat();
+      if (!info.isFile() || info.size !== totalBytes) {
+        throw new ToolError("PROTOCOL", "File changed during bounded read", false);
+      }
+      const local = Buffer.alloc(data.length);
+      const { bytesRead } = await handle.read(local, 0, data.length, offsetBytes);
+      if (bytesRead !== data.length || !local.equals(data)) {
+        throw new ToolError(
+          "PROTOCOL",
+          "OpenCode backend returned file bytes that do not match the local file Range",
+          false
+        );
+      }
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
-    if (projectPathKey(canonical) !== projectPathKey(project.directory)) {
-      throw new ToolError(
-        "SCOPE",
-        "OpenCode backend returned a VCS location outside the selected project",
-        false
-      );
+  }
+
+  private async assertNoSecretBoundaryCrossing(
+    canonical: string,
+    totalBytes: number,
+    start: number,
+    end: number
+  ): Promise<void> {
+    if (end <= start || this.redactionSecrets.length === 0) return;
+    const secretBuffers = this.redactionSecrets.map((secret) => ({
+      secret,
+      bytes: Buffer.from(secret, "utf8")
+    }));
+    const maxSecretBytes = secretBuffers.reduce(
+      (maximum, entry) => Math.max(maximum, entry.bytes.length),
+      0
+    );
+    if (maxSecretBytes <= 0) return;
+    if (maxSecretBytes > MAX_SECRET_BOUNDARY_SCAN_BYTES) {
+      if (start > 0 || end < totalBytes) {
+        throw new ToolError(
+          "UNSUPPORTED",
+          "Known secret is too long to verify fragment-boundary redaction safely",
+          false
+        );
+      }
+      return;
+    }
+    const contextStart = Math.max(0, start - maxSecretBytes + 1);
+    const contextEnd = Math.min(totalBytes, end + maxSecretBytes - 1);
+    const contextLength = contextEnd - contextStart;
+    if (contextLength <= 0) return;
+    let handle;
+    try {
+      handle = await open(canonical, "r");
+      const info = await handle.stat();
+      if (!info.isFile() || info.size !== totalBytes) {
+        throw new ToolError("PROTOCOL", "File changed during bounded read", false);
+      }
+      const buffer = Buffer.alloc(contextLength);
+      const { bytesRead } = await handle.read(buffer, 0, contextLength, contextStart);
+      if (bytesRead !== contextLength) {
+        throw new ToolError("PROTOCOL", "File changed during bounded read", false);
+      }
+      for (const entry of secretBuffers) {
+        if (entry.bytes.length === 0) continue;
+        let searchFrom = 0;
+        for (;;) {
+          const found = buffer.indexOf(entry.bytes, searchFrom);
+          if (found < 0) break;
+          searchFrom = found + 1;
+          const absoluteStart = contextStart + found;
+          const absoluteEnd = absoluteStart + entry.bytes.length;
+          const overlapsFragment = absoluteStart < end && absoluteEnd > start;
+          if (!overlapsFragment) continue;
+          const fullyInside = absoluteStart >= start && absoluteEnd <= end;
+          if (!fullyInside) {
+            throw new ToolError(
+              "UNSUPPORTED",
+              "A known secret crosses the requested fragment boundary; partial redaction cannot be guaranteed",
+              false
+            );
+          }
+        }
+      }
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
   }
 

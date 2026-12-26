@@ -878,7 +878,7 @@ describe("stage 6 VCS status", () => {
       projectId: "project-a",
       isGitRepo: true,
       provider: "git",
-      branch: { current: branch, default: "trunk" }
+      branch: { current: branch, default: null }
     });
     const byFile = Object.fromEntries(
       result.files.map((file: any) => [file.file, file])
@@ -888,24 +888,24 @@ describe("stage 6 VCS status", () => {
       staged: false,
       unstaged: true,
       untracked: false,
-      additions: 3,
-      deletions: 2
+      additions: null,
+      deletions: null
     });
     expect(byFile["staged.txt"]).toMatchObject({
       status: "added",
       staged: true,
       unstaged: false,
       untracked: false,
-      additions: 1,
-      deletions: 0
+      additions: null,
+      deletions: null
     });
     expect(byFile["untracked.txt"]).toMatchObject({
       status: "added",
       staged: false,
       unstaged: false,
       untracked: true,
-      additions: 1,
-      deletions: 0
+      additions: null,
+      deletions: null
     });
     const json = JSON.stringify(result);
     expect(json).not.toContain(".env");
@@ -916,16 +916,16 @@ describe("stage 6 VCS status", () => {
     expect(result.omittedSensitive).toBeGreaterThanOrEqual(2);
     expect(result.truncated).toBe(true);
     expect(result.limitations).toContain("sensitive_paths_omitted");
+    expect(result.limitations).toContain("line_stats_unavailable");
     expect(Buffer.byteLength(json, "utf8")).toBeLessThanOrEqual(128 * 1024);
-    const statusRequest = fixture.backend.requests.find(
-      (request) => request.pathname === "/api/vcs/status"
-    );
-    expect(statusRequest?.query).toMatchObject({
-      "location[directory]": fixture.projectA
-    });
+    expect(
+      fixture.backend.requests.some((request) =>
+        request.pathname.startsWith("/api/vcs")
+      )
+    ).toBe(false);
   });
 
-  it("handles non-Git projects, linked worktrees and VCS location/error validation", async () => {
+  it("handles non-Git projects and linked worktrees with safe local Git status", async () => {
     let worktreeBranch = "";
     const worktreeFixture = await startFixture({
       setup: async ({ projectA, projectB }) => {
@@ -966,7 +966,12 @@ describe("stage 6 VCS status", () => {
       status: "added",
       untracked: true
     });
-    expect(worktree.limitations).toContain("native_vcs_stats_incomplete");
+    expect(worktree.limitations).toContain("line_stats_unavailable");
+    expect(
+      worktreeFixture.backend.requests.some((request) =>
+        request.pathname.startsWith("/api/vcs")
+      )
+    ).toBe(false);
 
     const nonGitFixture = await startFixture();
     const notRepo = expectSuccess(
@@ -987,29 +992,10 @@ describe("stage 6 VCS status", () => {
       omittedLimit: 0
     });
     expect(notRepo.limitations).toContain("not_a_git_repository");
-
-    nonGitFixture.backend.behavior.vcsLocationOverride = nonGitFixture.projectB;
-    const before = nonGitFixture.backend.requests.filter(
-      (request) => request.pathname === "/api/vcs/status"
-    ).length;
-    expectToolError(
-      await callTool(nonGitFixture.connection, "opencode_vcs_status", {
-        projectId: "project-a"
-      }),
-      "SCOPE"
-    );
     expect(
-      nonGitFixture.backend.requests.filter(
-        (request) => request.pathname === "/api/vcs/status"
-      ).length
-    ).toBe(before);
-    nonGitFixture.backend.behavior.vcsLocationOverride = undefined;
-    nonGitFixture.backend.behavior.failVcsInfoStatus = 503;
-    expectToolError(
-      await callTool(nonGitFixture.connection, "opencode_vcs_status", {
-        projectId: "project-a"
-      }),
-      "UPSTREAM_UNAVAILABLE"
-    );
+      nonGitFixture.backend.requests.some((request) =>
+        request.pathname.startsWith("/api/vcs")
+      )
+    ).toBe(false);
   });
 });

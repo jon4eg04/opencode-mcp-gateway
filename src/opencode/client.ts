@@ -11,6 +11,8 @@ export const OPENCODE_RESPONSE_TOO_LARGE_MESSAGE =
   "OpenCode backend response exceeded the size limit";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MIN_BOUNDED_READ_RESPONSE_BYTES = 2048;
+
 const DEFAULT_MAX_RESPONSE_BYTES = 128 * 1024;
 
 export type OpencodeClientErrorCode =
@@ -1312,7 +1314,10 @@ export class OpencodeClient {
         url.toString(),
         { method: "GET", headers, redirect: "manual" },
         timeoutMs,
-        Math.min(this.maxResponseBytes, options.maxBytes + 16),
+        Math.min(
+          this.maxResponseBytes,
+          Math.max(options.maxBytes + 16, MIN_BOUNDED_READ_RESPONSE_BYTES)
+        ),
         this.fetchImpl
       );
     } catch (error) {

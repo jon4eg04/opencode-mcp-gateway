@@ -113,9 +113,12 @@ type Behavior = {
   failInterruptStatus?: number;
   failDiffStatus?: number;
   failFsReadStatus?: number;
+  forceFsRead416?: boolean;
+  fsReadWrongContentRange?: boolean;
   failVcsInfoStatus?: number;
   failVcsStatusStatus?: number;
   ignoreFsRange?: boolean;
+  fsReadCorruptBytes?: boolean;
   vcsLocationOverride?: string;
   onFsRead?: (
     relativePath: string,
@@ -1033,6 +1036,14 @@ export async function startSessionBackend(
         return;
       }
       await behavior.onFsRead?.(relativePath, absolute, location);
+      if (behavior.forceFsRead416) {
+        res.writeHead(416, {
+          "content-type": "application/json",
+          "content-range": `bytes */${content.length}`
+        });
+        res.end(JSON.stringify({ error: "range_not_satisfiable" }));
+        return;
+      }
       const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : null;
       const match =
         rangeHeader && !behavior.ignoreFsRange
@@ -1054,11 +1065,16 @@ export async function startSessionBackend(
           return;
         }
         const end = Math.min(requestedEnd, content.length - 1);
-        const sliced = content.subarray(start, end + 1);
+        const sliced = Buffer.from(content.subarray(start, end + 1));
+        if (behavior.fsReadCorruptBytes && sliced.length > 0) {
+          sliced[0] = sliced[0] === 0x41 ? 0x42 : 0x41;
+        }
         res.writeHead(206, {
           "content-type": "application/octet-stream",
           "content-length": String(sliced.length),
-          "content-range": `bytes ${start}-${end}/${content.length}`
+          "content-range": behavior.fsReadWrongContentRange
+            ? `bytes ${start + 1}-${end}/${content.length}`
+            : `bytes ${start}-${end}/${content.length}`
         });
         res.end(sliced);
         return;

@@ -24,11 +24,35 @@ export class ToolError extends Error {
   }
 }
 
-export function toolResult<T extends JsonValue>(structuredContent: T): ToolResult<T> {
-  return {
+// Bound the actual serialized MCP tool result, not only structuredContent.
+// structuredContent plus the compact JSON text fallback are both carried in
+// the result, so the limit accounts for the whole envelope.
+export const MAX_SERIALIZED_TOOL_RESULT_BYTES = 256 * 1024;
+
+function buildResult<T extends JsonValue>(
+  structuredContent: T,
+  isError: boolean
+): ToolResult<T> {
+  const result: ToolResult<T> = {
+    ...(isError ? { isError: true } : {}),
     structuredContent,
-    content: [{ type: "text", text: JSON.stringify(structuredContent, null, 2) }]
+    content: [{ type: "text", text: JSON.stringify(structuredContent) }]
   };
+  if (
+    Buffer.byteLength(JSON.stringify(result), "utf8") >
+    MAX_SERIALIZED_TOOL_RESULT_BYTES
+  ) {
+    throw new ToolError(
+      "PROTOCOL",
+      "Tool result exceeds the serialized size limit",
+      false
+    );
+  }
+  return result;
+}
+
+export function toolResult<T extends JsonValue>(structuredContent: T): ToolResult<T> {
+  return buildResult(structuredContent, false);
 }
 
 export function errorResult(
@@ -40,11 +64,7 @@ export function errorResult(
     ok: false as const,
     error: { code, message, retryable }
   };
-  return {
-    isError: true,
-    structuredContent,
-    content: [{ type: "text", text: JSON.stringify(structuredContent, null, 2) }]
-  };
+  return buildResult(structuredContent, true);
 }
 
 export async function safeTool<T extends JsonValue>(
