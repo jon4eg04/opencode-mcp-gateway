@@ -606,7 +606,18 @@ describe("stage 4 review fixes", () => {
     expect(JSON.stringify(health.verification)).toMatch(/auth0_oauth_external_https/i);
     expect(JSON.stringify(health.verification)).toMatch(/ciOnly|ubuntu/i);
     expect(JSON.stringify(health.verification)).not.toMatch(/liveUbuntu|ubuntuLive/i);
-    expect(JSON.stringify(health.verification)).toMatch(/refresh_after_reconnect|reconnect/i);
+    const verification = health.verification as {
+      windowsLive?: string[];
+      pending?: string[];
+    };
+    expect(verification.windowsLive).toContain(
+      "server_instructions_refresh_after_reconnect_at_final_connection"
+    );
+    expect(verification.pending).toEqual([]);
+    expect(JSON.stringify(health.limitations)).toMatch(
+      /Server Instructions delivery and refresh after reconnect were live-verified/i
+    );
+    expect(JSON.stringify(health.limitations)).not.toMatch(/remains to be checked/i);
     expect(JSON.stringify(health)).not.toContain(VALID_TOKEN);
     expect(JSON.stringify(health)).not.toContain(BACKEND_PASSWORD);
 

@@ -185,7 +185,7 @@ Tools registered by the Gateway:
 
 ### MCP Server Instructions and reconnect
 
-`MCP-INSTRUCTIONS.md` is loaded at startup and returned in MCP `initialize`. A trusted override can be set with `--instructions-file` or `server.instructionsFile`. Instructions are advisory; authentication, scope, permission and limit checks are enforced in code. After changing instructions, reconnect the MCP client/connector so the new `initialize` response is fetched; instructions are not pushed into an already initialized connection.
+`MCP-INSTRUCTIONS.md` is loaded once at Gateway startup and returned in MCP `initialize`. A trusted override can be set with `--instructions-file` or `server.instructionsFile`. Instructions are advisory; authentication, scope, permission and limit checks are enforced in code. After changing the instructions file or configured override, restart the Gateway, refresh/reconnect the MCP client/connector so a fresh `initialize` response is fetched, and use a new chat/thread. Instructions are not pushed into an already initialized connection; an existing thread or connector may retain a sticky tool/instructions metadata snapshot, and deeper client caching behavior is outside Gateway control.
 
 ## Security model and limitations
 
@@ -203,8 +203,9 @@ Tools registered by the Gateway:
 ## Verified status
 
 - Automated validation runs on Windows and Ubuntu with Node 20 and Node 26 (`pnpm run validate`: typecheck production/tests, tests, build); CI covers Ubuntu, not a live Ubuntu deployment.
-- Windows live verification covered Auth0 OAuth via external HTTPS in real browser ChatGPT, reading existing sessions/history/files, creating and executing a session with Desktop closed, session visibility after opening Desktop, native permission Ask/Allow Once with independent file and diff confirmation, native write/edit denial, SSH tunnel interruption/recovery, duplicate `requestId` safety, forbidden project/`.git/config` denial, and Server Instructions delivery.
-- Server Instructions refresh after reconnect is intentionally tracked for final connection verification. R1.1 auto-start/recovery and R2 multi-environment routing are not implemented.
+- Windows live verification covered Auth0 OAuth via external HTTPS in real browser ChatGPT, reading existing sessions/history/files, creating and executing a session with Desktop closed, session visibility after opening Desktop, native permission Ask/Allow Once with independent file and diff confirmation, native write/edit denial, SSH tunnel interruption/recovery, duplicate `requestId` safety, forbidden project/`.git/config` denial, and Server Instructions delivery and refresh after reconnect following a connector refresh.
+- **R1 A3 Server Instructions acceptance record (2026-12-27, `f6aa599`):** in real ChatGPT after connector refresh, the manager observed the new temporary instructions test block in tool metadata, received a successful `bridge_health` result, and received the exact unique private marker after the fixed test phrase; old permission-policy descriptors disappeared from all 18 registered tools. After restoring the original configuration, `CHECK_OK (baseline)` confirmed the original config and default-instructions hashes, no test process or instructions override, and Gateway health OK. Windows live coverage applies; Ubuntu remains CI-only. Existing chats may retain a sticky metadata snapshot, and deeper client caching is not guaranteed.
+- R1.1 auto-start/recovery and R2 multi-environment routing are not implemented.
 
 ## Migration from v1 / legacy bridge
 
