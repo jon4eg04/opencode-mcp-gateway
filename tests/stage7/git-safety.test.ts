@@ -249,4 +249,92 @@ describe("stage 7 Git safety", () => {
     expect(afterPath.limitations).not.toContain("trusted_git_executable_unavailable");
     await expect(readFile(marker, "utf8")).rejects.toThrow();
   });
+
+  it("blocks dotted subsection filter config plus index-only attributes without executing the filter", async () => {
+    let markerPath = "";
+    const fixture = await startStage7Fixture({
+      setup: async ({ root, projectA }) => {
+        markerPath = join(root, "dotted-index-marker.txt");
+        const scriptPath = join(root, "dotted-index-marker.cjs");
+        await writeFile(
+          scriptPath,
+          `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, "EXECUTED");\n`,
+          "utf8"
+        );
+        initRepo(projectA, { "tracked.txt": "base\n" });
+        // Git accepts attributes from the index even when .gitattributes is
+        // absent from the working tree.
+        await writeFile(
+          join(projectA, ".gitattributes"),
+          "tracked.txt filter=evil\n",
+          "utf8"
+        );
+        git(projectA, ["add", ".gitattributes"]);
+        await rm(join(projectA, ".gitattributes"), { force: true });
+        // Old dotted subsection syntax: not a [filter "evil"] header, but Git
+        // parses it as the same filter.evil configuration.
+        await writeFile(
+          join(projectA, ".git", "config"),
+          `${await readFile(join(projectA, ".git", "config"), "utf8")}\n[filter.evil]\n\tclean = node "${forward(scriptPath)}"\n\tprocess = node "${forward(scriptPath)}"\n`,
+          "utf8"
+        );
+        await writeFile(join(projectA, "tracked.txt"), "same\n", "utf8");
+      }
+    });
+    fixtures.push(fixture);
+    const control = plainGit(fixture.projectA, ["status", "--porcelain"]);
+    expect(control.status).toBe(0);
+    expect(await readFile(markerPath, "utf8")).toContain("EXECUTED");
+    await rm(markerPath, { force: true });
+    // Force Git to reconsider the clean filter after the control run.
+    await writeFile(join(fixture.projectA, "tracked.txt"), "next\n", "utf8");
+
+    const result = expectSuccess(
+      await callTool(fixture.connection, "opencode_vcs_status", {
+        projectId: "project-a"
+      })
+    );
+    expect(result).toMatchObject({
+      projectId: "project-a",
+      isGitRepo: true,
+      provider: "git",
+      files: [],
+      returned: 0,
+      truncated: true
+    });
+    expect(result.limitations).toEqual(["unsafe_git_configuration"]);
+    await expect(readFile(markerPath, "utf8")).rejects.toThrow();
+    expect(
+      fixture.backend.requests.some((request) =>
+        request.pathname.startsWith("/api/vcs")
+      )
+    ).toBe(false);
+  });
+
+  it("fails closed on unsafe attributes that exist only in the Git index", async () => {
+    const root = await tempDir("stage7-index-attributes-");
+    await writeFile(join(root, "tracked.txt"), "base\n", "utf8");
+    git(root, ["init", "-q"]);
+    git(root, ["config", "user.email", "stage7@example.invalid"]);
+    git(root, ["config", "user.name", "Stage7"]);
+    git(root, ["add", "."]);
+    git(root, ["commit", "-q", "-m", "base"]);
+    await writeFile(
+      join(root, ".gitattributes"),
+      "tracked.txt filter=evil\n",
+      "utf8"
+    );
+    git(root, ["add", ".gitattributes"]);
+    await rm(join(root, ".gitattributes"), { force: true });
+    await writeFile(join(root, "tracked.txt"), "changed\n", "utf8");
+
+    const result = await readGitStatus(root);
+    expect(result).toMatchObject({
+      isGitRepo: true,
+      branch: null,
+      files: [],
+      truncated: true,
+      limitations: ["unsafe_git_attributes"]
+    });
+  });
 });

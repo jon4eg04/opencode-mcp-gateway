@@ -70,6 +70,45 @@ const UNSAFE_CONFIG_SECTIONS = new Set([
   "pager"
 ]);
 
+const SAFE_CONFIG_SECTIONS = new Set([
+  "user",
+  "branch",
+  "remote",
+  "status",
+  "gc",
+  "pack",
+  "index",
+  "log",
+  "rerere",
+  "color",
+  "advice",
+  "column",
+  "help",
+  "init",
+  "pull",
+  "push",
+  "fetch",
+  "protocol",
+  "safe",
+  "fsck",
+  "notes",
+  "rebase",
+  "am",
+  "apply",
+  "checkout",
+  "commit",
+  "tag",
+  "format",
+  "clone",
+  "url",
+  "http",
+  "web",
+  "gui",
+  "sequence",
+  "track",
+  "transfer"
+]);
+
 const SAFE_CORE_KEYS = new Set([
   "repositoryformatversion",
   "filemode",
@@ -91,7 +130,13 @@ const SAFE_CORE_KEYS = new Set([
   "ignorestat"
 ]);
 
-const UNSAFE_CORE_KEYS = new Set([
+const SAFE_EXTENSION_KEYS = new Set([
+  "objectformat",
+  "worktreeconfig",
+  "refstorage"
+]);
+
+const UNSAFE_CONFIG_KEY_NAMES = new Set([
   "fsmonitor",
   "hookspath",
   "sshcommand",
@@ -101,7 +146,23 @@ const UNSAFE_CORE_KEYS = new Set([
   "attributesfile",
   "excludesfile",
   "gitproxy",
-  "worktree"
+  "worktree",
+  "command",
+  "external",
+  "textconv",
+  "uploadpack",
+  "receivepack",
+  "proxy",
+  "promisor",
+  "partialclonefilter",
+  "submodulesummary",
+  "clean",
+  "smudge",
+  "process",
+  "driver",
+  "helper",
+  "gpgsign",
+  "signingkey"
 ]);
 
 const SAFE_ATTRIBUTE_TOKENS =
@@ -116,62 +177,139 @@ function isInside(parent: string, child: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function safeConfigValue(value: string): string {
-  return value.trim().replace(/^"|"$/g, "").toLowerCase();
-}
-
-function inspectConfigText(text: string): string | null {
-  let section = "";
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#") || line.startsWith(";")) continue;
-    if (line.startsWith("[")) {
-      const end = line.indexOf("]");
-      if (end < 0) return "unsafe_git_configuration";
-      const header = line.slice(1, end).trim();
-      const match = /^([^\s"]+)/.exec(header);
-      if (!match) return "unsafe_git_configuration";
-      section = match[1]!.toLowerCase();
-      if (UNSAFE_CONFIG_SECTIONS.has(section)) return "unsafe_git_configuration";
-      continue;
+function inspectCanonicalConfigKeys(keys: readonly string[]): string | null {
+  for (const rawKey of keys) {
+    const key = rawKey.trim().toLowerCase();
+    if (key.length === 0) continue;
+    const firstDot = key.indexOf(".");
+    const lastDot = key.lastIndexOf(".");
+    if (firstDot <= 0 || lastDot < firstDot || lastDot === key.length - 1) {
+      return "unsafe_git_configuration";
     }
-    if (section.length === 0) return "unsafe_git_configuration";
-    const equals = line.indexOf("=");
-    const rawKey = (equals >= 0 ? line.slice(0, equals) : line).trim();
-    const key = rawKey.replace(/^"|"$/g, "").toLowerCase();
-    const value = equals >= 0 ? safeConfigValue(line.slice(equals + 1)) : "";
+    const section = key.slice(0, firstDot);
+    if (UNSAFE_CONFIG_SECTIONS.has(section)) return "unsafe_git_configuration";
+    const keyName = key.slice(lastDot + 1);
+    if (UNSAFE_CONFIG_KEY_NAMES.has(keyName)) return "unsafe_git_configuration";
     if (section === "core") {
-      if (UNSAFE_CORE_KEYS.has(key)) {
-        if (key === "fsmonitor" && ["false", "off", "0", ""].includes(value)) continue;
+      const coreKey = key.slice(firstDot + 1);
+      if (coreKey.includes(".") || !SAFE_CORE_KEYS.has(coreKey)) {
         return "unsafe_git_configuration";
       }
-      if (!SAFE_CORE_KEYS.has(key)) return "unsafe_git_configuration";
       continue;
     }
     if (section === "extensions") {
-      if (!["objectformat", "worktreeconfig", "refstorage"].includes(key)) {
+      const extensionKey = key.slice(firstDot + 1);
+      if (extensionKey.includes(".") || !SAFE_EXTENSION_KEYS.has(extensionKey)) {
         return "unsafe_git_configuration";
       }
       continue;
     }
-    if (section === "status" || section === "remote") {
-      if (
-        [
-          "fsmonitor",
-          "command",
-          "external",
-          "textconv",
-          "uploadpack",
-          "receivepack",
-          "proxy",
-          "promisor",
-          "partialclonefilter",
-          "submodulesummary"
-        ].includes(key)
-      ) {
-        return "unsafe_git_configuration";
-      }
+    if (!SAFE_CONFIG_SECTIONS.has(section)) {
+      return "unsafe_git_configuration";
     }
+  }
+  return null;
+}
+
+async function inspectConfigWithGit(
+  executable: string,
+  configFile: string,
+  projectRoot: string
+): Promise<string | null> {
+  const result = await runGit(
+    executable,
+    [
+      "--no-pager",
+      "config",
+      "--file",
+      configFile,
+      "--list",
+      "--name-only",
+      "--null",
+      "--no-includes"
+    ],
+    projectRoot
+  );
+  if (
+    result.spawnErrorCode ||
+    result.timedOut ||
+    result.truncatedOutput ||
+    result.exitCode !== 0
+  ) {
+    return "unsafe_git_configuration";
+  }
+  const keys = result.stdout.split("\0").filter((key) => key.length > 0);
+  return inspectCanonicalConfigKeys(keys);
+}
+
+async function inspectIndexMetadata(
+  executable: string,
+  gitDir: string,
+  projectRoot: string
+): Promise<string | null> {
+  const listing = await runGit(
+    executable,
+    [
+      "--no-optional-locks",
+      "--no-pager",
+      "--git-dir",
+      gitDir,
+      "--work-tree",
+      projectRoot,
+      "ls-files",
+      "-z",
+      "--cached",
+      "--stage",
+      "--",
+      ".gitattributes",
+      ".gitmodules",
+      ":(glob)**/.gitattributes",
+      ":(glob)**/.gitmodules"
+    ],
+    projectRoot
+  );
+  if (
+    listing.spawnErrorCode ||
+    listing.timedOut ||
+    listing.truncatedOutput ||
+    listing.exitCode !== 0
+  ) {
+    return "git_safety_scan_incomplete";
+  }
+  for (const record of listing.stdout.split("\0")) {
+    if (record.length === 0) continue;
+    const tab = record.indexOf("\t");
+    if (tab < 0) return "git_safety_scan_incomplete";
+    const meta = record.slice(0, tab).trim().split(/\s+/);
+    const path = record.slice(tab + 1);
+    const base = path.split("/").at(-1)?.toLowerCase() ?? "";
+    if (base === ".gitmodules") return "submodules_not_supported";
+    if (base !== ".gitattributes") continue;
+    if (meta.length < 3) return "unsafe_git_attributes";
+    const [mode, sha, stage] = meta;
+    if (
+      stage !== "0" ||
+      (mode !== "100644" && mode !== "100755") ||
+      !sha ||
+      !/^[0-9a-f]{40,64}$/i.test(sha)
+    ) {
+      return "unsafe_git_attributes";
+    }
+    const blob = await runGit(
+      executable,
+      ["--no-pager", "--git-dir", gitDir, "cat-file", "blob", sha],
+      projectRoot
+    );
+    if (
+      blob.spawnErrorCode ||
+      blob.timedOut ||
+      blob.truncatedOutput ||
+      blob.exitCode !== 0 ||
+      Buffer.byteLength(blob.stdout, "utf8") > GIT_ATTRIBUTES_MAX_BYTES
+    ) {
+      return "unsafe_git_attributes";
+    }
+    if (inspectAttributesText(blob.stdout)) return "unsafe_git_attributes";
   }
   return null;
 }
@@ -287,18 +425,32 @@ async function inspectGitSafety(projectDir: string): Promise<GitSafetyInspection
     }
   }
 
+  const executable = resolveTrustedGitExecutable(projectRoot);
+  if (!executable) {
+    return {
+      isGitRepo: true,
+      safe: false,
+      limitation: "trusted_git_executable_unavailable"
+    };
+  }
+
   const configFiles = [
-    join(commonDir, "config"),
-    join(gitDir, "config.worktree")
+    { path: join(commonDir, "config"), required: true },
+    { path: join(gitDir, "config.worktree"), required: false }
   ];
   for (const configFile of configFiles) {
-    const config = readSmallRegularFileSync(configFile, GIT_CONFIG_MAX_BYTES);
+    const config = readSmallRegularFileSync(configFile.path, GIT_CONFIG_MAX_BYTES);
     if (!config.ok) {
-      if (config.missing) continue;
+      if (config.missing && !configFile.required) continue;
       return { isGitRepo: true, safe: false, limitation: "unsafe_git_configuration" };
     }
-    const reason = inspectConfigText(config.text);
+    const reason = await inspectConfigWithGit(executable, configFile.path, projectRoot);
     if (reason) return { isGitRepo: true, safe: false, limitation: reason };
+  }
+
+  const indexLimitation = await inspectIndexMetadata(executable, gitDir, projectRoot);
+  if (indexLimitation) {
+    return { isGitRepo: true, safe: false, limitation: indexLimitation };
   }
 
   const explicitAttributeFiles = [
