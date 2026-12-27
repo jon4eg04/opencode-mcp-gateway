@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,7 @@ import {
   BACKEND_PASSWORD,
   makeProjectDir,
   makeTempDir,
+  repoRoot,
   validConfigObject,
   writeJson,
   writeUnprotectedJson
@@ -368,16 +370,21 @@ describe("Hub configuration validation", () => {
     );
   });
 
-  it("builds a neutral protected init template with generated distinct secrets", () => {
+  it("builds a neutral protected init skeleton with a generated Hub secret and no implicit node routes", () => {
     const initial = buildInitialHubConfigObject();
-    expect(initial).toMatchObject({ mode: "hub" });
-    const parsed = initial as {
-      auth: { token: string };
-      nodes: Array<{ token: string; endpoint: string; projects: unknown[] }>;
-    };
-    expect(parsed.nodes[0]?.endpoint).toBe("http://127.0.0.1:8787/mcp");
-    expect(parsed.nodes[0]?.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(initial).toMatchObject({ mode: "hub", nodes: [] });
+    const parsed = initial as { auth: { token: string }; nodes: unknown[] };
+    expect(parsed.nodes).toEqual([]);
     expect(parsed.auth.token).toMatch(/^[0-9a-f]{64}$/);
-    expect(parsed.nodes[0]?.token).not.toBe(parsed.auth.token);
+  });
+
+  it("keeps the public Hub example config valid and placeholder-only", () => {
+    const example = JSON.parse(
+      readFileSync(join(repoRoot, "hub.config.example.json"), "utf8")
+    ) as unknown;
+    const validated = validateHubConfigValue(example);
+    expect(validated.nodes).toHaveLength(1);
+    expect(JSON.stringify(example)).toMatch(/REPLACE_WITH_/);
+    expect(JSON.stringify(example)).not.toMatch(/auth0|password|C:\\\\Users|\/home\//i);
   });
 });

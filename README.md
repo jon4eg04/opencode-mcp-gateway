@@ -1,16 +1,26 @@
 # opencode-mcp-gateway
 
-A local MCP Gateway that exposes explicitly configured local OpenCode v2 sessions over the MCP Streamable HTTP endpoint. It is intentionally narrow: it does not launch OpenCode processes, manage tunnels, elevated services, or arbitrary shell access.
+A local MCP Gateway that exposes explicitly configured local OpenCode v2 sessions over the MCP Streamable HTTP endpoint. The same codebase also provides an optional **Multi-node Hub** (R2) that statically routes one stable MCP connector/tool set to trusted standalone Gateway nodes on separate hosts. It is intentionally narrow: it does not launch OpenCode processes, manage tunnels, elevated services, auto-register nodes, or expose arbitrary shell/proxy access.
 
 ```text
+Standalone node:
 ChatGPT / MCP client
   -> HTTPS endpoint (operator-managed reverse proxy or SSH tunnel)
   -> Gateway /mcp (127.0.0.1)
   -> one existing loopback OpenCode v2 server
   -> explicitly configured local project directories
+
+Multi-node Hub:
+ChatGPT / one connector
+  -> existing HTTPS endpoint / OAuth (unchanged)
+  -> Hub /mcp (127.0.0.1, authenticated)
+  -> static route by exact global projectId
+     -> loopback node route or restricted SSH reverse forward
+        -> Gateway node /mcp (distinct bearer)
+        -> local OpenCode v2 + local project controls
 ```
 
-The Gateway is a **resource server**, not an authorization server. It supports MCP OAuth 2.1 resource-server validation against an external authorization server (such as Auth0) and a single-operator Bearer mode.
+Both modes are **resource servers**, not authorization servers. They support MCP OAuth 2.1 resource-server validation against an external authorization server (such as Auth0) and a single-operator Bearer mode.
 
 ## Documentation
 
@@ -98,9 +108,69 @@ A neutral JSON example is in [`gateway.config.example.json`](gateway.config.exam
 
 The active environment names are documented in [`.env.example`](.env.example):
 
-- Required at startup/doctor: `OPENCODE_SERVER_PASSWORD` (Basic Auth password for the external OpenCode backend).
-- Optional: `OPENCODE_SERVER_USERNAME` (default `opencode`), `OPENCODE_GATEWAY_CONFIG`, `OPENCODE_GATEWAY_HOST`, `OPENCODE_GATEWAY_PORT`, `OPENCODE_GATEWAY_ALLOWED_HOSTS`, `OPENCODE_GATEWAY_INSTRUCTIONS_FILE`, `OPENCODE_BASE_URL`, and `OPENCODE_GATEWAY_TOKEN` (bearer mode alternative to `auth.token`).
+- Standalone node required at startup/doctor: `OPENCODE_SERVER_PASSWORD` (Basic Auth password for the external OpenCode backend).
+- Standalone node optional: `OPENCODE_SERVER_USERNAME` (default `opencode`), `OPENCODE_GATEWAY_CONFIG`, `OPENCODE_GATEWAY_HOST`, `OPENCODE_GATEWAY_PORT`, `OPENCODE_GATEWAY_ALLOWED_HOSTS`, `OPENCODE_GATEWAY_INSTRUCTIONS_FILE`, `OPENCODE_BASE_URL`, and `OPENCODE_GATEWAY_TOKEN` (bearer mode alternative to `auth.token`).
+- Hub optional: `OPENCODE_HUB_CONFIG`, `OPENCODE_HUB_HOST`, `OPENCODE_HUB_PORT`, `OPENCODE_HUB_ALLOWED_HOSTS`, `OPENCODE_HUB_INSTRUCTIONS_FILE`. Hub has no backend password or static token environment alternative; secrets stay in the protected Hub config file. Standalone `OPENCODE_GATEWAY_*`, `OPENCODE_BASE_URL`, and `OPENCODE_SERVER_*` overrides are rejected by Hub commands rather than silently reinterpreted.
 - Legacy v1 variables (`OPENCODE_BRIDGE_*`, `OPENCODE_BIN`, `TAILSCALE_BIN`, `CLOUDFLARED_BIN`) are rejected with a migration error.
+
+### Multi-node Hub (R2)
+
+Hub mode is explicit and separate from standalone mode: it uses `mode: "hub"`, dedicated `hub-init`/`hub-doctor`/`hub-start` commands, and a protected Hub config that never contains OpenCode backend credentials or local project directories. Standalone configs without `mode` continue to work unchanged; a Hub config is rejected by node commands and a node config is rejected by Hub commands.
+
+An example with placeholders only is in [`hub.config.example.json`](hub.config.example.json):
+
+```json
+{
+  "mode": "hub",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8788,
+    "allowedHosts": ["127.0.0.1", "localhost"]
+  },
+  "auth": {
+    "mode": "bearer",
+    "token": "REPLACE_WITH_RANDOM_HUB_TOKEN_AT_LEAST_32_BYTES"
+  },
+  "nodes": [
+    {
+      "nodeId": "replace-node-id",
+      "name": "Replace with node display name",
+      "endpoint": "http://127.0.0.1:8787/mcp",
+      "token": "REPLACE_WITH_DISTINCT_RANDOM_NODE_TOKEN_AT_LEAST_32_BYTES",
+      "projects": [
+        { "projectId": "replace-project-id", "name": "Replace with project display name" }
+      ]
+    }
+  ]
+}
+```
+
+Hub setup outline (full enrollment, tunnel/service templates and staged cutover/rollback are in [docs/deployment.md](docs/deployment.md)):
+
+```bash
+pnpm install
+pnpm run build
+pnpm run hub:init -- --config "$HOME/.config/opencode-mcp-gateway/hub.config.json"
+# Add explicit node routes (scripts/hub-node-enroll.mjs) and/or edit the
+# protected Hub config: set OAuth2 or a random bearer token, exact loopback
+# node endpoints, distinct node tokens and explicit project allowlists.
+pnpm run hub:doctor -- --config "$HOME/.config/opencode-mcp-gateway/hub.config.json"
+pnpm run hub:start -- --config "$HOME/.config/opencode-mcp-gateway/hub.config.json"
+```
+
+`hub-init` writes a protected Hub skeleton with a generated random Hub token (never printed) and no implicit node routes; add explicit node routes/tokens (via the enrollment helper or careful protected edit shown in [docs/deployment.md](docs/deployment.md#multi-node-hub-enrollment-and-staged-cutover)) before `hub-doctor`/`hub-start` can validate/start. `hub-doctor` validates config and performs bounded authenticated node contract/backend probes, printing safe status only (nonzero for invalid config or any non-`ok` aggregate); `hub-start` serves the same 18 MCP tools as standalone. OAuth protected-resource metadata is served on both well-known paths when Hub uses `auth.mode: "oauth2"`; existing OAuth resource/issuer/audience/scopes can stay unchanged when the existing HTTPS proxy is switched to Hub during an approved maintenance window.
+
+Hub behavior and limits:
+
+- **Static routing and identity:** projects are globally unique and equal to node-local project IDs; node IDs, endpoints, ports, tokens and project IDs are unique and bounded (at most 16 nodes, 128 total projects). No aliases, rewriting, dynamic inference or fallback routing. Session/message IDs and cursors remain native/opaque and are always scoped by `projectId`.
+- **Same tools:** Hub exposes the shared local definitions of all 18 tools with the same names, input schemas, annotations and project-scoped arguments. Node instructions/descriptions/tool discovery are not trusted as policy. The pinned node contract is authenticated `initialize` protocol `2025-11-25`, server identity `opencode-chatgpt-bridge` `0.1.0`, and exact tool names/input schemas/annotations. Saved verification is short-lived, rechecked by fresh health/project probes and invalidated after node errors.
+- **Strict result handling:** upstream JSON-RPC IDs, protocol, result envelope, bounded strict DTOs, returned/nested project/session/request IDs and secret/endpoint absence are validated. Safe `structuredContent` and compact JSON text fallback are rebuilt through the shared 256 KiB result helper; malformed/secret-bearing/unknown-field envelopes return fixed safe errors. Node-local redaction and scope checks remain authoritative; Hub is not full DLP.
+- **Availability and failures:** `list_projects` always includes configured projects/nodes with explicit `available`/`limited`/`offline` status, `nodeId`, node display name, issue code, partial flag and bounded deterministic output; extra node project entries are ignored, while missing/duplicate/malformed listings fail closed with an explicit issue. `bridge_health` reports Hub mode, per-node reachable/authenticated/compatible/version/backend/project count/failure category and aggregate `ok`/`degraded`/`unavailable` without copying standalone live-verification claims. Unknown `projectId` fails `SCOPE` locally; a failed routed call is never sent to another node. Pre-dispatch failures may be retryable; after dispatch timeouts/malformed responses on writes return `TIMEOUT_OR_UNKNOWN` without automatic replay. For create/send, reconcile with the same `projectId` and original `requestId`; for abort/model/agent inspect actual state.
+- **Bounds:** Hub defaults: 30 s whole-operation deadline (fits the node's 15 s bounded operation + overhead), 5 s fresh probe deadline, 384 KiB bounded streaming node response cap (accounting for the full 256 KiB MCP result envelope), 320 KiB request cap, per-node concurrency 4, total node concurrency 16 with no queue and immediate `BUSY`, shared 16 concurrent MCP requests, 256 KiB inbound JSON body and default 20 burst / 60 req/min MCP rate limit. Redirects and compressed/non-JSON/SSE responses are refused; no unbounded timers or mutation retries.
+- **Security boundary:** Hub is single-operator over explicitly configured trusted nodes; compromised nodes/Hub are outside the guarantees. Hub never sends client OAuth/bearer tokens or arbitrary headers/URLs/MCP methods to nodes, forwards only validated arguments to a known tool on one configured node, and never exposes raw OpenCode APIs, permission approvals, shell/tunnel management or auto-registration.
+- **Enrollment helper:** `node scripts/hub-node-enroll.mjs help` (after `pnpm run build`) provides neutral protected-config helpers for `init-node` (protected node config + optional protected token file), `add`/`remove`/`check` Hub routes with `--dry-run`, explicit conflicts/no silent overwrite, idempotent no-op checks, optional protected backup and no token printing. Tunnels, SSH keys/known_hosts, reverse-forward listeners, services/startup and Apache changes remain explicit operator steps documented in [docs/deployment.md](docs/deployment.md#multi-node-hub-enrollment-and-staged-cutover). No live Hub deployment, DNS/Apache/OAuth change, tunnel/service installation or real-model smoke is performed by implementation or tests.
+
+R2 Hub automated coverage is test-suite acceptance only; live two-host acceptance, tunnel/service operation and cutover are separate operator-approved Phase 7 steps and are **not claimed** here.
 
 ## Authentication
 
@@ -186,7 +256,7 @@ Tools registered by the Gateway:
 
 - Run as an ordinary user from the repository or installed package. Node.js 20+ and pnpm are required.
 - Protected config files are created with `0600`; verify permissions and keep the containing directory private.
-- R1 does not install systemd units or auto-start processes (R1.1 is separate and not implemented here). Keep Gateway/backend startup under operator control or your own external supervisor.
+- R1/R2 do not install systemd units, Windows tasks, official tunnels or auto-start processes (R1.1 is separate and not implemented here). Keep Gateway/Hub/backend startup and tunnels under operator control or your own external supervisor; see [docs/deployment.md](docs/deployment.md) for neutral templates.
 - Use an operator-managed TLS reverse proxy/tunnel; never expose the Gateway HTTP port directly. Windows and Ubuntu are in CI; Ubuntu has no claimed live acceptance beyond CI.
 
 ### MCP Server Instructions and reconnect
@@ -211,7 +281,8 @@ Tools registered by the Gateway:
 - Automated validation runs on Windows and Ubuntu with Node 20 and Node 26 (`pnpm run validate`: typecheck production/tests, tests, build); CI covers Ubuntu, not a live Ubuntu deployment.
 - Windows live verification covered Auth0 OAuth via external HTTPS in real browser ChatGPT, reading existing sessions/history/files, creating and executing a session with Desktop closed, session visibility after opening Desktop, native permission Ask/Allow Once with independent file and diff confirmation, native write/edit denial, SSH tunnel interruption/recovery, duplicate `requestId` safety, forbidden project/`.git/config` denial, and Server Instructions delivery and refresh after reconnect following a connector refresh.
 - **R1 A3 Server Instructions acceptance record (2026-12-27, `f6aa599`):** in real ChatGPT after connector refresh, the manager observed the new temporary instructions test block in tool metadata, received a successful `bridge_health` result, and received the exact unique private marker after the fixed test phrase; old permission-policy descriptors disappeared from all 18 registered tools. After restoring the original configuration, `CHECK_OK (baseline)` confirmed the original config and default-instructions hashes, no test process or instructions override, and Gateway health OK. Windows live coverage applies; Ubuntu remains CI-only. Existing chats may retain a sticky metadata snapshot, and deeper client caching is not guaranteed.
-- R1.1 auto-start/recovery and R2 multi-environment routing are not implemented.
+- **R2 Multi-node Hub implementation:** automated tests cover strict Hub config/CLI/doctor, protected enrollment helpers, pinned node handshake, bounded node HTTP/deadlines/no-replay, strict result binding/secret scanning/256 KiB envelope limits, aggregation with offline/limited/malformed nodes, two real Gateway HTTP nodes backed by OpenCode fixtures (including overlapping native IDs, all 18 tools, async flows, idempotency, lost-response reconciliation, local file/find/diff/permissions/forms/VCS policy), OAuth metadata/auth failures, shared transport limits and standalone compatibility. `pnpm run validate` is the repository check. **Live Hub acceptance across real hosts, SSH/tunnel/service installation, Apache cutover and real-model smoke are not performed or claimed**; those remain separate operator-approved Phase 7 steps in [docs/deployment.md](docs/deployment.md).
+- R1.1 auto-start/recovery is not implemented; Hub enrollment scripts do not install OS services or tunnels.
 
 ## Migration from v1 / legacy bridge
 
@@ -233,6 +304,7 @@ pnpm run typecheck:test
 pnpm test
 pnpm run build
 pnpm run validate
+pnpm run smoke:hub # loopback synthetic two-node Hub smoke (fixture OpenCode, no real models)
 ```
 
 ## License

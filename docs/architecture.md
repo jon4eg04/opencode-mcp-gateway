@@ -1,34 +1,52 @@
 # Architecture and contracts
 
-This document describes the permanent R1 architecture. For user-facing setup, security limits, and verified status see [README.md](../README.md); for operations and rollback see [deployment.md](deployment.md).
+This document describes the permanent standalone Gateway (R1) and Multi-node Hub (R2) architecture. For user-facing setup, security limits, and verified status see [README.md](../README.md); for operations and rollback see [deployment.md](deployment.md).
 
 ## Runtime shape
 
 ```text
+Standalone node:
 ChatGPT / MCP client
   -> operator-managed HTTPS endpoint (reverse proxy or tunnel)
   -> Gateway /mcp (loopback, authenticated Streamable HTTP JSON)
   -> typed OpenCode v2 HTTP client
   -> one existing loopback OpenCode Server
   -> configured projects, native sessions and OpenCode-owned permissions
+
+Multi-node Hub:
+ChatGPT / existing connector + OAuth
+  -> existing HTTPS reverse proxy
+  -> Hub /mcp (loopback, authenticated, same 18 tool catalog)
+  -> immutable global projectId -> node route (one node only)
+  -> stateless authenticated MCP JSON over fixed loopback endpoint
+     (direct loopback forward or restricted SSH reverse forward)
+  -> standalone Gateway node /mcp (distinct bearer)
+  -> that host's OpenCode v2 + local scope/session/permission controls
 ```
 
-Gateway is a single Node.js process. It does not start, stop, or supervise OpenCode, create tunnels or OS services, write a project database, or store session mappings. OpenCode native session IDs are the only session IDs.
+Gateway/Hub are single Node.js processes. They do not start, stop, or supervise OpenCode, create tunnels or OS services, write a project database, or store session mappings. OpenCode native session IDs are the only session IDs. Hub is a static route/aggregation/dispatch layer; each node remains the authority for its local filesystem, sessions, cursors, locks, idempotency and native permissions.
 
 ## Components
 
 | Path | Responsibility |
 |---|---|
-| `src/cli.ts` | `init`, `doctor`, `start`, `help`; legacy service commands return unsupported migration errors. |
-| `src/config/gateway.ts`, `src/config/bootstrap.ts` | Strict JSON config validation, CLI/env precedence, protected config creation, legacy rejection. |
-| `src/mcp/instructions.ts` | Loads the default or trusted operator instructions file at startup; UTF-8, non-empty, 16 KiB maximum. |
-| `src/mcp/tools.ts` | Registers 18 MCP tools, safe result wrappers, capability/limitation metadata. |
-| `src/server/http.ts`, `src/server/fetch.ts`, `src/server/rate-limit.ts` | Express loopback transport, mandatory auth, Host checks, stateless MCP JSON, body/concurrency/rate limits, `/health`. |
+| `src/cli.ts` | Standalone `init`/`doctor`/`start`/`help`; Hub `hub-init`/`hub-doctor`/`hub-start`; legacy service commands return unsupported migration errors. |
+| `src/config/gateway.ts`, `src/config/bootstrap.ts` | Strict node JSON config validation, CLI/env precedence, protected config creation, legacy rejection. |
+| `src/mcp/instructions.ts` | Loads default/override instructions (standalone `MCP-INSTRUCTIONS.md`, Hub `MCP-HUB-INSTRUCTIONS.md`); UTF-8, non-empty, 16 KiB maximum. |
+| `src/mcp/catalog.ts`, `src/mcp/capabilities.ts` | Single source of truth for all 18 tool names, titles/descriptions, input schemas, annotations, local JSON-schema contract, handler binding and shared result wrapping. |
+| `src/mcp/tools.ts` | Standalone tool handlers (native OpenCode/session behavior) registered through the shared catalog. |
+| `src/server/mcp-http.ts`, `src/server/http.ts`, `src/server/fetch.ts`, `src/server/rate-limit.ts` | Shared Express loopback transport, mandatory header auth, Host/Origin checks, stateless MCP JSON, body/concurrency/rate limits, `/health`, OAuth metadata paths; standalone runtime assembly. |
 | `src/auth/oauth.ts` | OAuth 2.1 resource-server validation (issuer, audience, scopes, subjects, JWKS) and protected-resource metadata. |
 | `src/opencode/client.ts` | Typed OpenCode v2 client: URLs, headers, timeouts, redirect refusal, bounded responses, runtime decoders, typed errors. |
 | `src/sessions/accessor.ts`, `src/sessions/cursors.ts` | Scope/session operations, idempotency, status correlation, busy/write guards, bounded history/diff, read-only pending permissions/forms, opaque cursors. |
 | `src/security/projects.ts`, `src/security/file-policy.ts`, `src/security/paths.ts`, `src/security/secure-file.ts` | Canonical project registry, per-operation scope/location checks, sensitive-path and file policy, protected config ACL/file helpers. |
 | `src/workspace/find.ts`, `src/workspace/git-status.ts` | Bounded streaming find and fail-closed read-only local Git status. |
+| `src/hub/config.ts` | Strict `mode: "hub"` protected config validation: loopback/fixed `/mcp` endpoints, unique node/port/token/global project IDs, bounded counts/lengths, Hub auth (OAuth/bearer) without backend credentials, inventory init. |
+| `src/hub/registry.ts` | Immutable/frozen route snapshot from config; projectId -> exactly one configured node/project; no runtime mutation or aliases. |
+| `src/hub/node-client.ts` | Thin bounded version-checked MCP JSON client: pinned initialize/tools-list contract, cached verification, strict JSON-RPC/envelope validation, no arbitrary methods/URLs/headers, no redirects/compression/SSE, streaming byte cap, deadlines/abort, no retries. |
+| `src/hub/result-schemas.ts` | Strict bounded Zod DTOs for node `bridge_health`, `list_projects` and all 16 project-tool results and typed error envelopes. |
+| `src/hub/runtime.ts`, `src/hub/http.ts`, `src/hub/limits.ts` | Hub MCP server identity/instructions, project dispatch/binding/secret checks, health/list_projects aggregation, per-node/total concurrency, bounded probes, Hub HTTP startup. |
+| `src/hub/enroll.ts`, `scripts/hub-node-enroll.mjs` | Pure protected node/Hub config enrollment helpers and dry-run/check/add/remove script with no token printing or silent overwrite. |
 | `src/errors.ts`, `src/types.ts` | Typed errors and shared types. |
 
 ## Configuration and identity invariants
@@ -68,10 +86,36 @@ Gateway exposes 18 tools over stateless Streamable HTTP JSON. Results use struct
 | `opencode_find_files` | Bounded streaming project-relative path search; never follows symlinks/junctions; reports truncation/omissions. |
 | `opencode_vcs_status` | Read-only local audited Git status; fail-closed on unsafe config/attributes; no commit/push/stage/deploy mutation and no native `/api/vcs*` dependency. |
 
+## Multi-node Hub configuration and identity
+
+- Hub config requires `"mode": "hub"` and top-level `server`, `auth`, `nodes`; node configs have no `mode` and keep their exact existing schema/behavior. Node and Hub loaders are mutually exclusive; Hub commands reject standalone env overrides and node-only flags such as `--opencode-url`.
+- Each node has a stable unique bounded `nodeId`, display name, exact canonical `http://<literal-loopback>:<port>/mcp` endpoint (no DNS except validated `localhost`, no credentials/query/fragment/redirect/discovery), distinct independently generated bearer token (32–512 visible ASCII bytes, never equal to other nodes or Hub token), and a nonempty explicit project allowlist. At most 16 nodes and 128 total projects. Unique node IDs, normalized endpoints, ports, tokens and globally unique `projectId`s are enforced. Config snapshot is immutable for process lifetime; changes require explicit validated restart.
+- Project IDs are globally unique and equal node-local project IDs. No aliases, concatenation, rewrite, fallback, dynamic inference or recycling. Native session/message IDs and opaque cursors stay native and are scoped by `projectId`; a cursor/ID from one route is never remapped to another.
+- Hub auth reuses standalone OAuth 2.1 protected-resource validation (both metadata paths) or header bearer for isolated smoke tests. Hub never stores OpenCode Basic Auth passwords or local project directories. Expected config/instruction file protections (Windows effective ACL / POSIX `0600`, regular non-symlink) apply.
+
+## Hub node protocol, compatibility and bounds
+
+Hub treats each node as a fixed configured endpoint running the existing stateless Streamable HTTP JSON MCP interface. It is a narrow client, not an arbitrary proxy:
+
+- Requests are only fixed JSON-RPC `initialize`, `tools/list`, and `tools/call` for a locally known tool name, POSTed with only node bearer, JSON content headers and `Accept: application/json, text/event-stream` (required by MCP transport); node must answer `200 application/json` (SSE/other content types rejected). Client OAuth/access tokens, arbitrary headers, URLs, methods and tool names are never forwarded.
+- Compatibility handshake: authenticated `initialize` with protocol version `2025-11-25` must return exact `protocolVersion`, `capabilities.tools.listChanged === true`, and `serverInfo` name `opencode-chatgpt-bridge` / version `0.1.0`; then `tools/list` must return exactly the local 18 tool names with canonical-equal local `inputSchema` and `annotations` (no extra fields, no pagination, no trusting node descriptions/instructions as policy). Any mismatch fails closed before forwarding (`UNSUPPORTED`).
+- Successful contract verification is cached per node for 30 s by default to avoid tripling node rate-limit consumption; fresh `bridge_health` / `list_projects` probes always force a handshake, and any node request error/malformed result invalidates the cache so the next operation re-verifies. Cached success is never used for health/availability claims.
+- HTTP controls: manual redirect refusal (any 3xx rejected), `Content-Encoding` must be absent/identity (compression rejected before reading), content type must be media type `application/json`, response body streamed with a 384 KiB cap independent of `Content-Length` (node tool result is itself capped at 256 KiB, leaving JSON-RPC/envelope overhead), request cap 320 KiB, UTF-8 fatal decode + JSON parse, strict JSON-RPC 2.0 response keys/version/exact ID/result-or-error, no retries/resends. Every request uses an explicit deadline/AbortController and parent cancellation; timers/listeners/bodies are cleaned up in `finally`.
+- Default deadlines/concurrency: Hub dispatch whole-operation deadline 30 s (node SessionAccessor operation deadline is 15 s, plus handshake/response overhead), handshake call cap 4 s, fresh probe deadline 5 s, per-node concurrency 4, total node concurrency 16, bounded probe parallelism 8 across nodes (no queues), immediate `BUSY` on saturation, and shared transport limit 16 concurrent MCP HTTP requests / 256 KiB body / default rate limiter. Slow/offline nodes use only their own slots and never block healthy nodes.
+
+## Hub result handling and aggregation
+
+- Project tools resolve exact `projectId` against the immutable snapshot before any network call; unknown/empty IDs return `SCOPE`/`VALIDATION`, and only the resolved node is called once. Original validated arguments (`projectId`, native IDs, `requestId`, opaque cursors, model/agent/etc.) are sent unchanged.
+- For `tools/call`, strict envelope validation requires exactly one text block equal to `JSON.stringify(structuredContent)` plus `structuredContent`, no unknown envelope/content fields. Success structured content is parsed by a strict bounded DTO schema for that tool (unknown fields rejected, list/count/length caps), then checked for top-level/nested `projectId`, returned `sessionId`/`requestId`/message/diff/model/agent bindings to the request. Error results must be the known `{ok:false,error:{code,message,retryable}}` DTO with allowed code. Known Hub/node tokens and configured endpoints in any returned DTO/error fail closed. Safe structured content is rebuilt as `structuredContent` + compact JSON text via the shared `toolResult`/256 KiB serialized-envelope helper; no raw upstream errors, metadata, instructions or unknown fields are forwarded.
+- Error/phase semantics: pre-dispatch handshake/connection/auth/incompatible/protocol failures map to safe `UPSTREAM_UNAVAILABLE`/`UNSUPPORTED`/`PROTOCOL`/`BUSY` errors (retryable only where safe); explicit node HTTP 401/403/429 map to safe auth/busy errors. After a `tools/call` dispatch, timeout/disconnect/malformed/secret-bearing envelope on a write tool returns `TIMEOUT_OR_UNKNOWN` (reconcile create/send with original `projectId` + `requestId`; inspect state for abort/model/agent) and never auto-retries or routes elsewhere. Read-only post-dispatch transport failure maps to retryable `UPSTREAM_UNAVAILABLE`; malformed read result maps to `PROTOCOL`. Valid node logical errors are preserved with safe typed code/message/retryable.
+- `bridge_health` (Hub): local aggregation only; probes each node in bounded parallel with fresh authenticated contract handshake + validated node `bridge_health` call. Reports `mode:"hub"`, Hub identity/authMode, aggregate `status` (`ok` = all nodes healthy; `degraded` = >=1 healthy but not all; `unavailable` = none), per-node `status` (`ok`/`degraded`/`unavailable`), `reachable`/`authenticated`/`compatible` positively proven flags, verified gateway/backend version when available, backend availability/compat, configured project count and safe failure category. Capabilities carry automated-hub evidence and `verification: "automated_hub_contract"` only; `liveHubAcceptance: "not_claimed"` and no standalone live-verification copy. Node instructions/limitations are ignored as policy; only validated backend status is extracted.
+- `list_projects` (Hub): deterministic config-order list of only Hub-configured projects, preserving `id`/`name`/`available` and adding `nodeId`, node display name, `status` (`available`/`limited`/`offline`) and safe issue code, plus node summary and explicit `partial`/limitations. Fresh authenticated node handshake + validated node `list_projects` call per node; `available:true` requires node compatible AND node list entry present/unique/`available:true`. Extra node project IDs are ignored; missing configured entries -> `project_missing` limited; node available false -> `project_unavailable` limited; duplicate entries or malformed/secret-bearing list -> whole node list fail-closed (`project_list_invalid`/`duplicate_project_entry`); unreachable/auth/incompatible/protocol/timeout -> offline with node issue. Bounded node parallelism/deadline and bounded output size apply.
+
 ## Security design and limits
 
 - **Scope:** `SessionAccessor`/project registry are the single access boundary. Validate canonical project paths, backend location, session membership, provenance, and parent/fork restrictions per operation. Controlling an existing non-Gateway session requires explicit `allowedSessionIds` or `allowAllSessions: true`.
 - **Permissions:** OpenCode evaluates global/project/agent/session/saved-approval rules. Gateway neither injects nor compares policy; pending requests/forms are read-only. Permissions are not an OS sandbox and do not isolate same-user processes.
 - **Data boundaries:** Sensitive-path defaults plus operator `readDenyPatterns` apply to read/find/diff/VCS, including original/canonical/intermediate link components. Known secrets are redacted from visible text; redaction is not DLP. Untrusted message/file/diff/tool content never changes scope or authorization.
 - **Bounds:** HTTP body, concurrency, rate, timeout, page, history, diff, file, and serialized MCP result limits apply; oversized or incomplete results fail closed or report `truncated`/`limitations`. See README for current limits.
-- **No hidden side effects:** Gateway does not spawn OpenCode, manage services/tunnels, write legacy state, or expose elevation/arbitrary shell endpoints. Errors do not include credentials or raw upstream bodies.
+- **Hub boundary:** Hub is single-operator/trusted-node only; compromised nodes/Hub are outside the guarantees. It uses distinct per-node bearers, static config routes, no arbitrary URL/header/method proxy, no auto-registration/secret discovery, no permission approval, no tunnel/shell actions, and validates every node result envelope/DTO/binding before rebuilding bounded output. Node-local redaction/scope/permission checks remain authoritative; Hub checks are not a full DLP.
+- **No hidden side effects:** Gateway/Hub do not spawn OpenCode, manage services/tunnels, write legacy state, or expose elevation/arbitrary shell endpoints. Errors do not include credentials, node endpoints or raw upstream bodies.

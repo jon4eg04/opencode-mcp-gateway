@@ -228,7 +228,7 @@ function parseUrl(value: string, label: string): URL {
   }
 }
 
-function validateLoopbackBackendUrl(value: string): string {
+export function validateLoopbackBackendUrl(value: string): string {
   const url = parseUrl(value, "OpenCode backend");
   if (url.protocol !== "http:" || !isLoopbackHostname(url.hostname)) {
     throw new UserError("OpenCode backend URL must use http on a loopback host");

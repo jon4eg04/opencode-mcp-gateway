@@ -316,7 +316,15 @@ export function loadHubConfig(
     );
   }
   const configPath = resolve(configPathRaw);
-  const text = readProtectedFileSync(configPath);
+  let text: string;
+  try {
+    text = readProtectedFileSync(configPath);
+  } catch (error) {
+    if (error instanceof UserError) {
+      throw new UserError(error.message.split(configPath).join("[hub-config]"));
+    }
+    throw new UserError("Hub configuration file could not be read safely");
+  }
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(text);
@@ -408,20 +416,9 @@ export function buildInitialHubConfigObject(): Record<string, unknown> {
       mode: "bearer",
       token: randomBytes(32).toString("hex")
     },
-    nodes: [
-      {
-        nodeId: "replace-node-id",
-        name: "Replace with node display name",
-        endpoint: "http://127.0.0.1:8787/mcp",
-        token: randomBytes(32).toString("hex"),
-        projects: [
-          {
-            projectId: "replace-project-id",
-            name: "Replace with project display name"
-          }
-        ]
-      }
-    ]
+    // Routes are added explicitly after node configs/tokens are provisioned;
+    // a Hub config with no nodes is intentionally not startable/valid.
+    nodes: []
   };
 }
 
