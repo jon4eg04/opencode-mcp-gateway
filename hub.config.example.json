@@ -1,0 +1,29 @@
+{
+  "mode": "hub",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8788,
+    "allowedHosts": [
+      "127.0.0.1",
+      "localhost"
+    ]
+  },
+  "auth": {
+    "mode": "bearer",
+    "token": "REPLACE_WITH_RANDOM_HUB_TOKEN_AT_LEAST_32_BYTES"
+  },
+  "nodes": [
+    {
+      "nodeId": "replace-node-id",
+      "name": "Replace with node display name",
+      "endpoint": "http://127.0.0.1:8787/mcp",
+      "token": "REPLACE_WITH_DISTINCT_RANDOM_NODE_TOKEN_AT_LEAST_32_BYTES",
+      "projects": [
+        {
+          "projectId": "replace-project-id",
+          "name": "Replace with project display name"
+        }
+      ]
+    }
+  ]
+}
