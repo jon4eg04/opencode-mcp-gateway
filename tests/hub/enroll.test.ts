@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -6,8 +7,17 @@ import { parseHubConfigObject, validateHubConfigValue } from "../../src/hub/conf
 import {
   addHubNode,
   buildNodeConfigObject,
-  removeHubNode
+  parseEnrollmentCliArgs,
+  removeHubNode,
+  updateProtectedHubConfig,
+  withExclusiveConfigLock,
+  writeProtectedNodeConfig
 } from "../../src/hub/enroll.js";
+import {
+  createProtectedFile,
+  readProtectedFileSync,
+  verifyProtectedFile
+} from "../../src/security/secure-file.js";
 import { makeProjectDir, makeTempDir } from "../stage1/helpers.js";
 
 const tempDirs: string[] = [];
@@ -201,4 +211,214 @@ describe("Hub/node enrollment helpers", () => {
     expect(missing.changed).toBe(false);
     expect(() => removeHubNode(removed.value, "node-a")).toThrow(/last Hub node/i);
   });
+
+  it("parses enrollment flags strictly and rejects unknown, duplicate and conflicting options", () => {
+    expect(
+      parseEnrollmentCliArgs("add", [
+        "--hub-config",
+        "hub.json",
+        "--node-id",
+        "node-b",
+        "--name",
+        "Node B",
+        "--endpoint",
+        "http://127.0.0.1:9002/mcp",
+        "--project",
+        "project-b=Beta",
+        "--token-file",
+        "node.token",
+        "--dry-run"
+      ])
+    ).toMatchObject({
+      flags: {
+        "hub-config": "hub.json",
+        "node-id": "node-b",
+        "token-file": "node.token",
+        "dry-run": true
+      },
+      projects: ["project-b=Beta"]
+    });
+    expect(() => parseEnrollmentCliArgs("add", ["--unknown", "x"])).toThrow(/unknown|option/i);
+    expect(() =>
+      parseEnrollmentCliArgs("add", ["--force"])
+    ).toThrow(/not allowed|unknown|option/i);
+    expect(() =>
+      parseEnrollmentCliArgs("check", ["--dry-run"])
+    ).toThrow(/not allowed|unknown|option/i);
+    expect(() =>
+      parseEnrollmentCliArgs("add", ["--node-id", "one", "--node-id", "two"])
+    ).toThrow(/duplicate|only.*once/i);
+    expect(() =>
+      parseEnrollmentCliArgs("add", [
+        "--token-file",
+        "one",
+        "--node-config",
+        "two"
+      ])
+    ).toThrow(/mutually exclusive|token-file|node-config/i);
+    expect(() => parseEnrollmentCliArgs("add", ["--project"])).toThrow(/requires a value/i);
+    expect(() => parseEnrollmentCliArgs("remove", ["positional"])).toThrow(/unexpected|positional/i);
+  });
+
+  it("serializes concurrent protected Hub config updates without silent lost updates", async () => {
+    const root = await tempDir();
+    const configPath = join(root, "hub.config.json");
+    await createProtectedFile(
+      configPath,
+      JSON.stringify(hubValue(), null, 2) + "\n"
+    );
+    const addNode = (
+      nodeId: string,
+      port: number,
+      token: string,
+      projectId: string
+    ) =>
+      updateProtectedHubConfig(configPath, (current) =>
+        addHubNode(current, {
+          nodeId,
+          name: nodeId,
+          endpoint: `http://127.0.0.1:${port}/mcp`,
+          token,
+          projects: [{ projectId, name: projectId }]
+        })
+      );
+    const results = await Promise.allSettled([
+      addNode(
+        "node-b",
+        9002,
+        "concurrent-node-b-0123456789abcdef0123456789abcdef01",
+        "project-b"
+      ),
+      addNode(
+        "node-c",
+        9003,
+        "concurrent-node-c-0123456789abcdef0123456789abcdef01",
+        "project-c"
+      )
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected"
+    );
+    expect(rejected).toBeDefined();
+    expect(String(rejected?.reason)).toMatch(/lock|progress|concurrent|busy/i);
+    const afterFirst = parseHubConfigObject(
+      JSON.parse(readProtectedFileSync(configPath))
+    );
+    const afterIds = afterFirst.nodes.map((node) => node.nodeId).sort();
+    expect(afterIds).toHaveLength(2);
+    expect(afterIds).toContain("node-a");
+    expect(afterIds.some((id) => id === "node-b" || id === "node-c")).toBe(true);
+    if (afterIds.includes("node-b")) {
+      await addNode(
+        "node-c",
+        9003,
+        "concurrent-node-c-0123456789abcdef0123456789abcdef01",
+        "project-c"
+      );
+    } else {
+      await addNode(
+        "node-b",
+        9002,
+        "concurrent-node-b-0123456789abcdef0123456789abcdef01",
+        "project-b"
+      );
+    }
+    const final = parseHubConfigObject(JSON.parse(readProtectedFileSync(configPath)));
+    expect(final.nodes.map((node) => node.nodeId).sort()).toEqual([
+      "node-a",
+      "node-b",
+      "node-c"
+    ]);
+  }, 60_000);
+
+  it("rejects concurrent lock acquisition and releases the lock after success and failure", async () => {
+    const root = await tempDir();
+    const target = join(root, "locked.json");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let acquired!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => {
+      acquired = resolve;
+    });
+    const first = withExclusiveConfigLock(target, async () => {
+      acquired();
+      await held;
+      return "first";
+    });
+    await lockAcquired;
+    await expect(
+      withExclusiveConfigLock(target, async () => "second")
+    ).rejects.toThrow(/lock|progress|concurrent/i);
+    release();
+    await expect(first).resolves.toBe("first");
+    await expect(withExclusiveConfigLock(target, async () => "third")).resolves.toBe("third");
+    await expect(
+      withExclusiveConfigLock(target, async () => {
+        throw new Error("action failed");
+      })
+    ).rejects.toThrow(/action failed/i);
+    await expect(withExclusiveConfigLock(target, async () => "fourth")).resolves.toBe(
+      "fourth"
+    );
+  });
+
+  it("writes node config and token export transactionally without overwriting or changing tokens on ordinary rerun", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root, "project");
+    const raw = buildNodeConfigObject({
+      projects: [{ id: "project-a", name: "Project A", directory: projectDir }]
+    });
+    const configPath = join(root, "gateway.config.json");
+    const tokenOut = join(root, "node.token");
+    await writeProtectedNodeConfig(configPath, raw, { tokenOut });
+    await verifyProtectedFile(configPath);
+    await verifyProtectedFile(tokenOut);
+    const token = (raw.auth as { token: string }).token;
+    expect(readProtectedFileSync(tokenOut).trim()).toBe(token);
+    expect(readProtectedFileSync(configPath)).toContain(token);
+    await expect(
+      writeProtectedNodeConfig(configPath, raw, { tokenOut })
+    ).rejects.toThrow(/already exists|force/i);
+    expect(readProtectedFileSync(tokenOut).trim()).toBe(token);
+    expect(readProtectedFileSync(configPath)).toContain(token);
+
+    const newTokenOut = join(root, "node-2.token");
+    await expect(
+      writeProtectedNodeConfig(configPath, raw, { tokenOut: newTokenOut })
+    ).rejects.toThrow(/already exists|force/i);
+    expect(() => readProtectedFileSync(newTokenOut)).toThrow(/does not exist|private/i);
+
+    const existingToken = join(root, "existing.token");
+    await createProtectedFile(existingToken, "sentinel-token\n");
+    const freshConfig = join(root, "fresh-gateway.json");
+    await expect(
+      writeProtectedNodeConfig(freshConfig, raw, { tokenOut: existingToken })
+    ).rejects.toThrow(/already exists/i);
+    expect(() => readProtectedFileSync(freshConfig)).toThrow(/does not exist/i);
+    expect(readProtectedFileSync(existingToken)).toBe("sentinel-token\n");
+  }, 60_000);
+
+  it("rolls back a protected token export when the config cannot be written", async () => {
+    const root = await tempDir();
+    const projectDir = await makeProjectDir(root, "project");
+    const raw = buildNodeConfigObject({
+      projects: [{ id: "project-a", name: "Project A", directory: projectDir }]
+    });
+    const blocker = join(root, "not-a-directory");
+    await writeFile(blocker, "blocker", "utf8");
+    const configPath = join(blocker, "gateway.config.json");
+    const tokenOut = join(root, "orphan.token");
+    let message = "";
+    try {
+      await writeProtectedNodeConfig(configPath, raw, { tokenOut });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toMatch(/could not|failed|config/i);
+    expect(message).not.toContain((raw.auth as { token: string }).token);
+    await expect(verifyProtectedFile(tokenOut)).rejects.toThrow(/does not exist/i);
+  }, 60_000);
 });

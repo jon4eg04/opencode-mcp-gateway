@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createProtectedFile } from "../../src/security/secure-file.js";
@@ -29,6 +29,7 @@ import {
 import {
   jsonRpcSuccess,
   startFakeNode,
+  toolSuccessBody,
   VALID_INITIALIZE_RESULT
 } from "./fake-node.js";
 
@@ -143,11 +144,41 @@ describe("Hub CLI configuration, doctor and start wiring", () => {
     expect(output).toContain("node-alpha");
     expect(output).toContain("Aggregate status: ok");
     expect(output).toContain("2.6.7");
+    expect(output).toContain("project-alpha");
+    expect(output).toMatch(/read.?only.*(no|off|writable)/i);
     expect(output).not.toContain(HUB_TEST_TOKEN);
     expect(output).not.toContain(NODE_A_TOKEN);
     expect(output).not.toContain(node.url);
     expect(output).not.toContain(projectDir);
     expect(output).not.toContain(configPath);
+
+    backend.behavior.failInfoStatus = 503;
+    const backendDown = await runCli(["hub-doctor", "--config", configPath], {
+      cwd: root,
+      timeoutMs: 20_000
+    });
+    expect(backendDown.code).not.toBe(0);
+    const backendDownOutput = backendDown.stdout + backendDown.stderr;
+    expect(backendDownOutput).toMatch(/backend_unavailable|degraded|unavailable/i);
+    expect(backendDownOutput).toContain("project-alpha");
+    expect(backendDownOutput).not.toContain(NODE_A_TOKEN);
+    backend.behavior.failInfoStatus = undefined;
+
+    const movedProject = `${projectDir}-moved`;
+    await rename(projectDir, movedProject);
+    try {
+      const missingDir = await runCli(["hub-doctor", "--config", configPath], {
+        cwd: root,
+        timeoutMs: 20_000
+      });
+      expect(missingDir.code).not.toBe(0);
+      const missingOutput = missingDir.stdout + missingDir.stderr;
+      expect(missingOutput).toMatch(/project_unavailable|missing|limited/i);
+      expect(missingOutput).not.toContain(projectDir);
+      expect(missingOutput).not.toContain(NODE_A_TOKEN);
+    } finally {
+      await rename(movedProject, projectDir);
+    }
 
     const incompatibleNode = await startFakeNode({
       token: NODE_A_TOKEN,
@@ -223,6 +254,100 @@ describe("Hub CLI configuration, doctor and start wiring", () => {
     expect(invalid.stdout + invalid.stderr).toMatch(/not valid JSON/i);
     expect(invalid.stdout + invalid.stderr).not.toContain(invalidJsonPath);
   }, 60_000);
+
+  it("hub-doctor exits nonzero for missing, duplicate and incompatible project/backend readiness", async () => {
+    const root = await tempRoot();
+    let mode: "ok" | "missing" | "duplicate" | "incompatible" = "ok";
+    const fake = await startFakeNode({
+      token: NODE_A_TOKEN,
+      toolCall: (body) => {
+        const params = (body.params ?? {}) as { name?: string };
+        if (params.name === "bridge_health") {
+          return {
+            body: jsonRpcSuccess(
+              body.id,
+              toolSuccessBody({
+                ok: true,
+                gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
+                authMode: "bearer",
+                backend: {
+                  available: true,
+                  compatible: mode !== "incompatible",
+                  version: "2.6.7"
+                },
+                capabilities: [],
+                verification: { windowsLive: [], ciOnly: [], pending: [] },
+                limitations: [],
+                projectCount: 2
+              })
+            )
+          };
+        }
+        if (params.name === "list_projects") {
+          const projects =
+            mode === "missing"
+              ? [{ id: "project-one", name: "One", available: true }]
+              : mode === "duplicate"
+                ? [
+                    { id: "project-one", name: "One", available: true },
+                    { id: "project-one", name: "One duplicate", available: true }
+                  ]
+                : [
+                    { id: "project-one", name: "One", available: true },
+                    { id: "project-two", name: "Two", available: true }
+                  ];
+          return {
+            body: jsonRpcSuccess(body.id, toolSuccessBody({ projects }))
+          };
+        }
+        return { body: jsonRpcSuccess(body.id, toolSuccessBody({ ok: true })) };
+      }
+    });
+    cleanups.push(() => fake.close());
+    const configPath = join(root, "hub.config.json");
+    await writeJson(
+      configPath,
+      makeHubConfigObject({
+        nodes: [
+          {
+            nodeId: "node-readiness",
+            name: "Readiness Node",
+            endpoint: fake.url,
+            token: NODE_A_TOKEN,
+            projects: [
+              { projectId: "project-one", name: "One" },
+              { projectId: "project-two", name: "Two" }
+            ]
+          }
+        ]
+      })
+    );
+    const ok = await runCli(["hub-doctor", "--config", configPath], {
+      cwd: root,
+      timeoutMs: 20_000
+    });
+    expect(ok.code, ok.stderr).toBe(0);
+    const cases: Array<{
+      value: "ok" | "missing" | "duplicate" | "incompatible";
+      pattern: RegExp;
+    }> = [
+      { value: "missing", pattern: /project_missing/ },
+      { value: "duplicate", pattern: /duplicate_project_entry/ },
+      { value: "incompatible", pattern: /backend_incompatible/ }
+    ];
+    for (const testCase of cases) {
+      mode = testCase.value;
+      const result = await runCli(["hub-doctor", "--config", configPath], {
+        cwd: root,
+        timeoutMs: 20_000
+      });
+      expect(result.code, testCase.value).not.toBe(0);
+      const output = result.stdout + result.stderr;
+      expect(output, testCase.value).toMatch(testCase.pattern);
+      expect(output).not.toContain(NODE_A_TOKEN);
+      expect(output).not.toContain(fake.url);
+    }
+  }, 90_000);
 
   it("rejects node configs in Hub commands, conflicting flags and lists Hub commands in help", async () => {
     const root = await tempRoot();

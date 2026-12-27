@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
+import { isIP } from "node:net";
 import { dirname, resolve } from "node:path";
 import { z } from "zod/v4";
 import {
@@ -18,6 +19,7 @@ import {
   loadInstructions,
   type LoadedInstructions
 } from "../mcp/instructions.js";
+import { MAX_SERIALIZED_TOOL_RESULT_BYTES } from "../mcp/results.js";
 import { isLoopbackHostname } from "../security/loopback.js";
 import { PROJECT_ID_PATTERN } from "../security/projects.js";
 import {
@@ -45,6 +47,7 @@ export type HubNodeConfig = {
 
 export type HubConfig = {
   mode: "hub";
+  readOnly: boolean;
   server: {
     host: string;
     port: number;
@@ -77,6 +80,7 @@ const hubNodeSchema = z
 const hubFileSchema = z
   .object({
     mode: z.literal("hub"),
+    readOnly: z.boolean().optional(),
     server: serverSchema.optional(),
     auth: authSchema.optional(),
     nodes: z.array(hubNodeSchema)
@@ -106,6 +110,8 @@ const STANDALONE_ENV_KEYS = [
 ] as const;
 
 const NODE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_BEARER_TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{32,512}$/;
+const AGGREGATE_ISSUE_BOUND_CHARS = 64;
 
 function validateDisplayText(value: string, label: string): string {
   const text = value.trim();
@@ -147,8 +153,14 @@ function validateNodeEndpoint(value: string, nodeId: string): { endpoint: string
   if (url.pathname !== "/mcp") {
     throw new UserError(`Node ${nodeId} endpoint must use the fixed /mcp path`);
   }
-  if (!isLoopbackHostname(url.hostname)) {
-    throw new UserError(`Node ${nodeId} endpoint must use a literal loopback host`);
+  const endpointHost = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const literalLoopback =
+    endpointHost === "::1" ||
+    (isIP(endpointHost) === 4 && endpointHost.split(".")[0] === "127");
+  if (!literalLoopback) {
+    throw new UserError(
+      `Node ${nodeId} endpoint must use a literal loopback IP address (no DNS names)`
+    );
   }
   if (!url.port) {
     throw new UserError(`Node ${nodeId} endpoint must include an explicit loopback port`);
@@ -166,16 +178,100 @@ function validateNodeEndpoint(value: string, nodeId: string): { endpoint: string
 }
 
 function validateNodeToken(value: string, nodeId: string): string {
-  if (
-    Buffer.byteLength(value, "utf8") < 32 ||
-    Buffer.byteLength(value, "utf8") > 512 ||
-    !/^[\x21-\x7e]+$/.test(value)
-  ) {
+  if (!SAFE_BEARER_TOKEN_PATTERN.test(value)) {
     throw new UserError(
-      `Node ${nodeId} token must be a unique bearer token of 32-512 visible ASCII bytes`
+      `Node ${nodeId} token must be a unique bearer token of 32-512 safe ASCII token characters (A-Z, a-z, 0-9, '.', '_', '~', '+', '/', '=', '-')`
     );
   }
   return value;
+}
+
+function validateHubBearerToken(token: string): void {
+  if (!SAFE_BEARER_TOKEN_PATTERN.test(token)) {
+    throw new UserError(
+      "Hub bearer token must use 32-512 safe ASCII token characters (A-Z, a-z, 0-9, '.', '_', '~', '+', '/', '=', '-')"
+    );
+  }
+}
+
+export function assertNoHubNodePortConflict(
+  nodes: readonly HubNodeConfig[],
+  hubPort: number
+): void {
+  for (const node of nodes) {
+    const nodePort = Number(new URL(node.endpoint).port);
+    if (nodePort === hubPort) {
+      throw new UserError(
+        `Node ${node.nodeId} endpoint port must not overlap the Hub listener port`
+      );
+    }
+  }
+}
+
+function assertAggregateOutputBound(nodes: HubNodeConfig[]): void {
+  const issue = "x".repeat(AGGREGATE_ISSUE_BOUND_CHARS);
+  const structured = {
+    projects: nodes.flatMap((node) =>
+      node.projects.map((project) => ({
+        id: project.projectId,
+        name: project.name,
+        available: false,
+        nodeId: node.nodeId,
+        nodeName: node.name,
+        status: "available",
+        issue
+      }))
+    ),
+    partial: true,
+    nodes: nodes.map((node) => ({
+      nodeId: node.nodeId,
+      nodeName: node.name,
+      status: "unavailable",
+      projectCount: node.projects.length,
+      availableProjectCount: node.projects.length,
+      issue
+    })),
+    limitations: ["some_nodes_or_projects_are_not_available"]
+  };
+  const envelope = {
+    structuredContent: structured,
+    content: [{ type: "text", text: JSON.stringify(structured) }]
+  };
+  const bytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+  if (bytes > MAX_SERIALIZED_TOOL_RESULT_BYTES) {
+    throw new UserError(
+      "Hub configuration display names or project count exceed the safe serialized aggregate output bound"
+    );
+  }
+}
+
+function assertDisplayDataHasNoProtectedStrings(
+  nodes: HubNodeConfig[],
+  auth: AuthConfig
+): void {
+  const protectedValues = [
+    ...new Set(
+      [
+        ...nodes.map((node) => node.token),
+        ...nodes.map((node) => node.endpoint),
+        ...(auth.mode === "bearer" ? [auth.token] : [])
+      ].filter((value) => value.length > 0)
+    )
+  ];
+  const displayValues: string[] = [];
+  for (const node of nodes) {
+    displayValues.push(node.nodeId, node.name);
+    for (const project of node.projects) {
+      displayValues.push(project.projectId, project.name);
+    }
+  }
+  for (const value of displayValues) {
+    if (protectedValues.some((secret) => value.includes(secret))) {
+      throw new UserError(
+        "Configured node/project display data must not contain a known token or endpoint"
+      );
+    }
+  }
 }
 
 function assertNoStandaloneEnvironment(env: NodeJS.ProcessEnv): void {
@@ -293,13 +389,21 @@ function validateHubNodes(
 
 export function validateHubConfigValue(value: unknown): {
   raw: z.infer<typeof hubFileSchema>;
+  readOnly: boolean;
   auth: AuthConfig;
   nodes: HubNodeConfig[];
 } {
   const raw = parseHubConfigObject(value);
+  const readOnly = raw.readOnly ?? true;
   const auth = resolveAuth(raw.auth, {});
+  if (auth.mode === "bearer") {
+    validateHubBearerToken(auth.token);
+  }
   const nodes = validateHubNodes(raw.nodes, auth);
-  return { raw, auth, nodes };
+  assertNoHubNodePortConflict(nodes, raw.server?.port ?? 8788);
+  assertAggregateOutputBound(nodes);
+  assertDisplayDataHasNoProtectedStrings(nodes, auth);
+  return { raw, readOnly, auth, nodes };
 }
 
 export function loadHubConfig(
@@ -331,7 +435,7 @@ export function loadHubConfig(
   } catch {
     throw new UserError("Hub configuration file is not valid JSON");
   }
-  const { raw, auth, nodes } = validateHubConfigValue(parsedJson);
+  const { raw, readOnly, auth, nodes } = validateHubConfigValue(parsedJson);
 
   const host = cli.host ?? env.OPENCODE_HUB_HOST?.trim() ?? raw.server?.host ?? "127.0.0.1";
   if (!host || !isLoopbackHostname(host)) {
@@ -342,6 +446,7 @@ export function loadHubConfig(
     (env.OPENCODE_HUB_PORT?.trim()
       ? parsePort(env.OPENCODE_HUB_PORT.trim(), "OPENCODE_HUB_PORT")
       : raw.server?.port ?? 8788);
+  assertNoHubNodePortConflict(nodes, port);
   const envAllowedHosts = env.OPENCODE_HUB_ALLOWED_HOSTS?.split(",")
     .map((value) => value.trim())
     .filter(Boolean);
@@ -390,6 +495,7 @@ export function loadHubConfig(
 
   return {
     mode: "hub",
+    readOnly,
     server: {
       host,
       port,
@@ -407,6 +513,7 @@ export function loadHubConfig(
 export function buildInitialHubConfigObject(): Record<string, unknown> {
   return {
     mode: "hub",
+    readOnly: true,
     server: {
       host: "127.0.0.1",
       port: 8788,

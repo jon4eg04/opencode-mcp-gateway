@@ -18,7 +18,12 @@ import {
   toolSuccessBody,
   VALID_INITIALIZE_RESULT
 } from "./fake-node.js";
-import type { HubRuntimeOptions } from "../../src/hub/runtime.js";
+import { HubRuntime, type HubRuntimeOptions } from "../../src/hub/runtime.js";
+import type { HubConfig, HubNodeConfig } from "../../src/hub/config.js";
+import {
+  DEFAULT_HUB_INSTRUCTIONS_PATH,
+  loadInstructions
+} from "../../src/mcp/instructions.js";
 import { createTokenBucketRateLimiter } from "../../src/server/rate-limit.js";
 import {
   freePort,
@@ -830,9 +835,313 @@ describe("Hub dispatch routing, binding and failure isolation", () => {
     expect(fake.requests).toHaveLength(0);
   });
 
-  it("does not create orphan requests or retry when the Hub runtime closes", async () => {
+  it("blocks all five mutation tools before network dispatch in readOnly staging mode while reads and health work", async () => {
+    const healthOk = {
+      ok: true,
+      gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
+      authMode: "bearer",
+      backend: { available: true, compatible: true, version: "2.6.7" },
+      capabilities: [],
+      verification: { windowsLive: [], ciOnly: [], pending: [] },
+      limitations: [],
+      projectCount: 1
+    };
     const fake = await startFakeNode({
       token: NODE_A_TOKEN,
+      toolCall: (body) => {
+        const params = (body.params ?? {}) as { name?: string };
+        if (params.name === "bridge_health") {
+          return { body: jsonRpcSuccess(body.id, toolSuccessBody(healthOk)) };
+        }
+        if (params.name === "list_projects") {
+          return {
+            body: jsonRpcSuccess(
+              body.id,
+              toolSuccessBody({
+                projects: [{ id: "project-alpha", name: "Alpha", available: true }]
+              })
+            )
+          };
+        }
+        if (params.name === "opencode_list_sessions") {
+          return {
+            body: jsonRpcSuccess(
+              body.id,
+              toolSuccessBody(defaultListSessionsResult("project-alpha"))
+            )
+          };
+        }
+        return { body: jsonRpcSuccess(body.id, toolSuccessBody({ ok: true })) };
+      }
+    });
+    cleanups.push(() => fake.close());
+    const config = await makeRuntimeHubConfig({
+      readOnly: true,
+      nodes: [
+        {
+          nodeId: "node-a",
+          name: "Node A",
+          endpoint: fake.url,
+          token: NODE_A_TOKEN,
+          projects: [{ projectId: "project-alpha", name: "Alpha" }]
+        }
+      ]
+    } as Parameters<typeof makeRuntimeHubConfig>[0]);
+    const runtimeHub = await startHubForTest(config);
+    cleanups.push(() => runtimeHub.close());
+    const connection = await connectHubMcp(runtimeHub.port);
+    cleanups.push(() => connection.close());
+
+    const writes: Array<[string, Record<string, unknown>]> = [
+      [
+        "opencode_create_session",
+        { projectId: "project-alpha", title: "T", requestId: "req-ro-create" }
+      ],
+      [
+        "opencode_send_message",
+        {
+          projectId: "project-alpha",
+          sessionId: "ses_ro",
+          text: "T",
+          requestId: "req-ro-send"
+        }
+      ],
+      [
+        "opencode_abort",
+        { projectId: "project-alpha", sessionId: "ses_ro" }
+      ],
+      [
+        "opencode_set_model",
+        {
+          projectId: "project-alpha",
+          sessionId: "ses_ro",
+          model: { providerID: "fixture-provider", id: "fixture-alt-model" }
+        }
+      ],
+      [
+        "opencode_set_agent",
+        { projectId: "project-alpha", sessionId: "ses_ro", agent: "plan" }
+      ]
+    ];
+    for (const [tool, args] of writes) {
+      const error = expectToolError(
+        await callTool(connection, tool, args),
+        "UNSUPPORTED"
+      );
+      expect(error.message, tool).toMatch(/read.?only|readonly|staging/i);
+    }
+    expect(allRequests(fake)).toBe(0);
+
+    const read = expectSuccess(
+      await callTool(connection, "opencode_list_sessions", {
+        projectId: "project-alpha"
+      })
+    );
+    expect(read.projectId).toBe("project-alpha");
+    const health = expectSuccess(
+      await callTool(connection, "bridge_health", {})
+    );
+    expect(health.readOnly).toBe(true);
+    expect(health.mutationToolsEnabled).toBe(false);
+    expect(health.status).toBe("ok");
+    expect(
+      health.capabilities.find(
+        (capability: { id: string }) => capability.id === "session_send_message_async"
+      )?.available
+    ).toBe(false);
+  });
+
+  it("scans decoded values and serialized variants for escaped node/Hub tokens in success, error, health and display data", async () => {
+    const escapedNodeA = `${"A".repeat(16)}\\${"B".repeat(16)}`;
+    const escapedNodeB = `${"C".repeat(16)}"${"D".repeat(16)}`;
+    const escapedHub = `${"H".repeat(16)}\\${"I".repeat(16)}"`;
+    const tokens = [escapedNodeA, escapedNodeB, escapedHub];
+    const escapedForms = (token: string) => [
+      token,
+      JSON.stringify(token).slice(1, -1)
+    ];
+    const healthOk = {
+      ok: true,
+      gateway: { name: "opencode-mcp-gateway", version: "0.1.0" },
+      authMode: "bearer",
+      backend: { available: true, compatible: true, version: "2.6.7" },
+      capabilities: [],
+      verification: { windowsLive: [], ciOnly: [], pending: [] },
+      limitations: [],
+      projectCount: 1
+    };
+    const makeManualConfig = async (
+      fakeAUrl: string,
+      fakeBUrl: string,
+      nodeAName = "Node A",
+      projectAName = "Alpha"
+    ): Promise<HubConfig> => ({
+      mode: "hub",
+      readOnly: false,
+      server: {
+        host: "127.0.0.1",
+        port: await freePort(),
+        allowedHosts: ["127.0.0.1", "localhost"]
+      },
+      auth: { mode: "bearer", token: escapedHub },
+      nodes: [
+        {
+          nodeId: "node-a",
+          name: nodeAName,
+          endpoint: fakeAUrl,
+          token: escapedNodeA,
+          projects: [{ projectId: "project-alpha", name: projectAName }]
+        },
+        {
+          nodeId: "node-b",
+          name: "Node B",
+          endpoint: fakeBUrl,
+          token: escapedNodeB,
+          projects: [{ projectId: "project-beta", name: "Beta" }]
+        }
+      ],
+      instructions: loadInstructions(undefined, undefined, DEFAULT_HUB_INSTRUCTIONS_PATH)
+    });
+
+    for (const targetToken of tokens) {
+      for (const mode of ["success", "error", "health", "display"] as const) {
+        const fakeA = await startFakeNode({
+          token: escapedNodeA,
+          toolCall: (body) => {
+            const params = (body.params ?? {}) as { name?: string };
+            if (params.name === "bridge_health") {
+              return {
+                body: jsonRpcSuccess(
+                  body.id,
+                  toolSuccessBody({
+                    ...healthOk,
+                    backend: {
+                      ...healthOk.backend,
+                      ...(mode === "health"
+                        ? { version: `2.6.7 ${targetToken}` }
+                        : {})
+                    }
+                  })
+                )
+              };
+            }
+            if (params.name === "list_projects") {
+              return {
+                body: jsonRpcSuccess(
+                  body.id,
+                  toolSuccessBody({
+                    projects: [
+                      { id: "project-alpha", name: "Alpha", available: true }
+                    ]
+                  })
+                )
+              };
+            }
+            if (params.name === "opencode_read_file") {
+              if (mode === "error") {
+                return {
+                  body: jsonRpcSuccess(
+                    body.id,
+                    toolErrorBody("SCOPE", `node error ${targetToken}`, false)
+                  )
+                };
+              }
+              return {
+                body: jsonRpcSuccess(
+                  body.id,
+                  toolSuccessBody({
+                    projectId: "project-alpha",
+                    path: "docs/readme.txt",
+                    encoding: "utf8",
+                    text: `content ${targetToken}`,
+                    offsetBytes: 0,
+                    nextOffsetBytes: null,
+                    returnedBytes: 1,
+                    totalBytes: 1,
+                    truncated: false,
+                    redacted: false,
+                    limitation: null
+                  })
+                )
+              };
+            }
+            return { body: jsonRpcSuccess(body.id, toolSuccessBody({ ok: true })) };
+          }
+        });
+        cleanups.push(() => fakeA.close());
+        const fakeB = await startFakeNode({ token: escapedNodeB });
+        cleanups.push(() => fakeB.close());
+        const config = await makeManualConfig(
+          fakeA.url,
+          fakeB.url,
+          mode === "display" ? `Node ${targetToken}` : "Node A",
+          mode === "display" ? `Project ${targetToken}` : "Alpha"
+        );
+        if (mode === "health") {
+          const runtime = new HubRuntime(config);
+          cleanups.push(async () => runtime.close());
+          const health = await runtime.getHealth();
+          expect(health.nodes[0]).toMatchObject({
+            status: "degraded",
+            failureCategory: "node_protocol"
+          });
+          const serialized = JSON.stringify(health);
+          for (const form of escapedForms(targetToken)) {
+            expect(serialized, `${targetToken}/${mode}`).not.toContain(form);
+          }
+          continue;
+        }
+        if (mode === "display") {
+          const runtime = new HubRuntime(config);
+          cleanups.push(async () => runtime.close());
+          let thrown: unknown;
+          try {
+            await runtime.getStatus();
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown, `${targetToken}/${mode}`).toBeInstanceOf(Error);
+          const message = thrown instanceof Error ? thrown.message : String(thrown);
+          for (const form of escapedForms(targetToken)) {
+            expect(message).not.toContain(form);
+          }
+          expect(message).toMatch(/protected|invalid|read.?only|protocol/i);
+          continue;
+        }
+        const runtimeHub = await startHubForTest(config);
+        cleanups.push(() => runtimeHub.close());
+        const connection = await connectHubMcp(runtimeHub.port, escapedHub);
+        cleanups.push(() => connection.close());
+        const error = expectToolError(
+          await callTool(connection, "opencode_read_file", {
+            projectId: "project-alpha",
+            path: "docs/readme.txt"
+          }),
+          "PROTOCOL"
+        );
+        const serialized = JSON.stringify(error);
+        for (const form of escapedForms(targetToken)) {
+          expect(serialized, `${targetToken}/${mode}`).not.toContain(form);
+        }
+        expect(serialized).not.toContain(fakeA.url);
+      }
+    }
+  });
+
+  it("does not create orphan requests or retry when the Hub runtime closes", async () => {
+    let toolCallSeen!: () => void;
+    const toolCallStarted = new Promise<void>((resolve) => {
+      toolCallSeen = resolve;
+    });
+    const fake = await startFakeNode({
+      token: NODE_A_TOKEN,
+      onRequest: (request) => {
+        if (
+          (request.body as { method?: string } | undefined)?.method === "tools/call"
+        ) {
+          toolCallSeen();
+        }
+      },
       toolCall: (body) => ({
         body: jsonRpcSuccess(
           body.id,
@@ -858,7 +1167,7 @@ describe("Hub dispatch routing, binding and failure isolation", () => {
     const pending = callTool(connection, "opencode_list_sessions", {
       projectId: "project-alpha"
     });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await toolCallStarted;
     hub.runtime.close();
     const outcome = await pending;
     expect(outcome.result?.isError).toBe(true);

@@ -473,7 +473,7 @@ describe("bounded Hub node client", () => {
       toolCall: (body) => ({
         status: 200,
         omitBody: true,
-        delayMs: 500,
+        delayMs: 1500,
         headers: {
           "content-length": "100"
         },
@@ -484,7 +484,7 @@ describe("bounded Hub node client", () => {
       const client = new HubNodeClient(nodeConfig(slowBody.url));
       await expectClientError(
         client.callTool("opencode_list_sessions", { projectId: "project-a" }, {
-          deadlineAt: Date.now() + 250
+          deadlineAt: Date.now() + 1_000
         }),
         { category: "timeout", phase: "dispatch", stage: "tool_call" }
       );
@@ -500,8 +500,19 @@ describe("bounded Hub node client", () => {
   });
 
   it("aborts in-flight requests on caller cancellation with no retry", async () => {
+    let toolCallSeen!: () => void;
+    const toolCallStarted = new Promise<void>((resolve) => {
+      toolCallSeen = resolve;
+    });
     const fake = await startFakeNode({
       token: NODE_TOKEN,
+      onRequest: (request) => {
+        if (
+          (request.body as { method?: string } | undefined)?.method === "tools/call"
+        ) {
+          toolCallSeen();
+        }
+      },
       toolCall: (body) => ({
         status: 200,
         delayMs: 500,
@@ -511,14 +522,21 @@ describe("bounded Hub node client", () => {
     try {
       const client = new HubNodeClient(nodeConfig(fake.url));
       const controller = new AbortController();
-      setTimeout(() => controller.abort(), 50);
-      await expectClientError(
-        client.callTool("opencode_list_sessions", { projectId: "project-a" }, {
+      const pending = client.callTool(
+        "opencode_list_sessions",
+        { projectId: "project-a" },
+        {
           deadlineAt: Date.now() + 5_000,
           signal: controller.signal
-        }),
-        { category: "aborted", phase: "dispatch", stage: "tool_call" }
+        }
       );
+      await toolCallStarted;
+      controller.abort();
+      await expectClientError(pending, {
+        category: "aborted",
+        phase: "dispatch",
+        stage: "tool_call"
+      });
       expect(
         fake.requests.filter(
           (request) =>

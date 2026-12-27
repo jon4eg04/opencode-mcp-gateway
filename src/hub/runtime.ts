@@ -14,7 +14,11 @@ import {
 } from "../mcp/catalog.js";
 import { ToolError, type ToolErrorCode } from "../mcp/results.js";
 import { omitExperimentalToolExecution } from "../mcp/sdk-compat.js";
-import type { HubConfig, HubNodeConfig } from "./config.js";
+import {
+  assertNoHubNodePortConflict,
+  type HubConfig,
+  type HubNodeConfig
+} from "./config.js";
 import {
   HUB_OPERATION_DEADLINE_MS,
   HUB_PER_NODE_CONCURRENCY,
@@ -97,6 +101,13 @@ type NodeHealthProbe = {
   failureCategory: string | null;
 };
 
+const MUTATION_DEPENDENT_CAPABILITIES = new Set<string>([
+  "session_list_get_create",
+  "session_send_message_async",
+  "session_abort",
+  "session_switch_model_agent"
+]);
+
 type NodeProjectProbe = {
   nodeId: string;
   nodeName: string;
@@ -105,9 +116,19 @@ type NodeProjectProbe = {
   projects: Map<string, { available: boolean; issue: string | null }>;
 };
 
+type NodeProbe = {
+  state: NodeState;
+  health: NodeHealthProbe;
+  projectStatus: "available" | "limited" | "offline";
+  projectIssue: string | null;
+  projects: Map<string, { available: boolean; issue: string | null }>;
+};
+
 export type HubHealthResult = {
   ok: true;
   mode: "hub";
+  readOnly: boolean;
+  mutationToolsEnabled: boolean;
   gateway: { name: string; version: string };
   authMode: "bearer" | "oauth2";
   status: "ok" | "degraded" | "unavailable";
@@ -131,6 +152,11 @@ export type HubHealthResult = {
     liveHubAcceptance: "not_claimed";
   };
   limitations: string[];
+};
+
+export type HubStatusResult = {
+  health: HubHealthResult;
+  projects: HubProjectsResult;
 };
 
 export type HubProjectsResult = {
@@ -314,8 +340,9 @@ export class HubRuntime {
   private closed = false;
 
   constructor(config: HubConfig, options: HubRuntimeOptions = {}) {
-    this.config = config;
+    this.config = { ...config, readOnly: config.readOnly !== false };
     this.registry = new HubRouteRegistry(config.nodes);
+    assertNoHubNodePortConflict(this.registry.listNodes(), config.server.port);
     this.options = {
       operationDeadlineMs: options.operationDeadlineMs ?? HUB_OPERATION_DEADLINE_MS,
       probeDeadlineMs: options.probeDeadlineMs ?? HUB_PROBE_DEADLINE_MS,
@@ -355,9 +382,17 @@ export class HubRuntime {
   }
 
   createMcpServer(): McpServer {
+    const modeNote = this.config.readOnly
+      ? "\n\nHub runtime mode: readOnly=true (staging); the five mutation tools are rejected before node dispatch."
+      : "\n\nHub runtime mode: readOnly=false (explicit writable); node-side scope, native permissions, locks and idempotency still apply.";
+    const baseInstructions = this.config.instructions.text;
+    const instructions =
+      Buffer.byteLength(baseInstructions + modeNote, "utf8") <= 16 * 1024
+        ? baseInstructions + modeNote
+        : baseInstructions;
     const server = new McpServer(
       { name: "opencode-chatgpt-bridge", version: "0.1.0" },
-      { instructions: this.config.instructions.text }
+      { instructions }
     );
     const handlers: ToolHandlerMap = {
       bridge_health: async (_args, extra) =>
@@ -377,7 +412,7 @@ export class HubRuntime {
     return server;
   }
 
-  async getHealth(signal?: AbortSignal): Promise<HubHealthResult> {
+  async getStatus(signal?: AbortSignal): Promise<HubStatusResult> {
     const combined = this.combineSignals(signal);
     try {
       const probes = await runBounded(
@@ -386,163 +421,189 @@ export class HubRuntime {
         async (index) => {
           const state = this.nodes[index]!;
           try {
-            return await this.probeNodeHealth(
+            return await this.probeNode(
               state,
               Date.now() + this.options.probeDeadlineMs,
               combined.signal
             );
           } catch {
             state.client.invalidateContract();
-            return this.failedHealthProbe(state, false, false, "node_protocol");
+            return this.failedProbe(state, {
+              reachable: false,
+              authenticated: false,
+              compatible: false,
+              version: null,
+              backend: null,
+              healthStatus: "unavailable",
+              healthFailure: "node_protocol",
+              projectStatus: "offline",
+              projectIssue: "node_protocol"
+            });
           }
         }
       );
-      const healthyNodeCount = probes.filter((node) => node.status === "ok").length;
-      const degradedNodeCount = probes.filter((node) => node.status === "degraded").length;
-      const unavailableNodeCount = probes.filter(
-        (node) => node.status === "unavailable"
-      ).length;
-      const status: HubHealthResult["status"] =
-        healthyNodeCount === probes.length
-          ? "ok"
-          : healthyNodeCount > 0
-            ? "degraded"
-            : "unavailable";
-      const projectCount = this.registry.listProjects().length;
-      const capabilities = [
-        {
-          id: "hub_routing",
-          available: true,
-          scope: "mcp_tool_semantics",
-          evidence: "static_configured_route_snapshot",
-          verification: "automated_hub_contract" as const
-        },
-        ...TOOL_CAPABILITY_IDS.map((id) => ({
-          id,
-          available: id === "project_registry" ? true : healthyNodeCount > 0,
-          scope: "mcp_tool_semantics",
-          evidence:
-            id === "project_registry"
-              ? "configured_project_allowlist"
-              : healthyNodeCount > 0
-                ? "at_least_one_node_passed_contract_and_backend_probe"
-                : "no_healthy_node",
-          verification: "automated_hub_contract" as const
-        })),
-        {
-          id: NATIVE_PERMISSION_CAPABILITY_ID,
-          available: healthyNodeCount > 0,
-          scope: "native_permission_enforcement",
-          evidence:
-            healthyNodeCount > 0
-              ? "at_least_one_node_passed_contract_and_backend_probe_native_permissions_remain_at_node"
-              : "no_healthy_node",
-          verification: "automated_hub_contract" as const
-        }
-      ];
-      return {
-        ok: true,
-        mode: "hub",
-        gateway: { name: "opencode-mcp-gateway-hub", version: "0.1.0" },
-        authMode: this.config.auth.mode,
-        status,
-        nodes: probes,
-        summary: {
-          nodeCount: probes.length,
-          healthyNodeCount,
-          degradedNodeCount,
-          unavailableNodeCount,
-          projectCount
-        },
-        capabilities,
-        verification: {
-          automated: [
-            "shared_tool_catalog_and_route_contract_tests",
-            "authenticated_node_contract_and_envelope_validation_tests",
-            "bounded_io_timeout_and_failure_isolation_tests"
-          ],
-          liveHubAcceptance: "not_claimed"
-        },
-        limitations: [...HUB_LIMITATIONS]
+      const result = {
+        health: this.buildHealthResult(probes),
+        projects: this.buildProjectsResult(probes)
       };
+      if (this.containsProtectedData(result)) {
+        throw new ToolError(
+          "PROTOCOL",
+          "Hub result contained a protected value",
+          false
+        );
+      }
+      return result;
     } finally {
       combined.dispose();
     }
   }
 
+  async getHealth(signal?: AbortSignal): Promise<HubHealthResult> {
+    return (await this.getStatus(signal)).health;
+  }
+
   async listProjects(signal?: AbortSignal): Promise<HubProjectsResult> {
-    const combined = this.combineSignals(signal);
-    try {
-      const probes = await runBounded(
-        this.nodes.length,
-        this.options.probeConcurrency,
-        async (index) => {
-          const state = this.nodes[index]!;
-          try {
-            return await this.probeNodeProjects(
-              state,
-              Date.now() + this.options.probeDeadlineMs,
-              combined.signal
-            );
-          } catch {
-            state.client.invalidateContract();
-            return this.failedProjectProbe(state, "offline", "node_protocol");
-          }
-        }
-      );
-      const probeByNode = new Map(probes.map((probe) => [probe.nodeId, probe]));
-      const projects: HubProjectsResult["projects"] = [];
-      for (const configured of this.registry.listProjects()) {
-        const probe = probeByNode.get(configured.node.nodeId);
-        const result = probe?.projects.get(configured.projectId);
-        if (!probe || !result) {
-          projects.push({
-            id: configured.projectId,
-            name: configured.name,
-            available: false,
-            nodeId: configured.node.nodeId,
-            nodeName: configured.node.name,
-            status: "offline",
-            issue: "node_not_probed"
-          });
-        } else {
-          projects.push({
-            id: configured.projectId,
-            name: configured.name,
-            available: result.available,
-            nodeId: configured.node.nodeId,
-            nodeName: configured.node.name,
-            status: result.available ? "available" : probe.status === "offline" ? "offline" : "limited",
-            issue: result.issue
-          });
-        }
-      }
-      const nodes: HubProjectsResult["nodes"] = probes.map((probe) => {
-        const configuredCount = this.nodeById.get(probe.nodeId)?.config.projects.length ?? 0;
-        const availableCount = [...probe.projects.values()].filter(
-          (project) => project.available
-        ).length;
+    return (await this.getStatus(signal)).projects;
+  }
+
+  private buildHealthResult(probes: NodeProbe[]): HubHealthResult {
+    const nodes = probes.map((probe) => probe.health);
+    const healthyNodeCount = nodes.filter((node) => node.status === "ok").length;
+    const degradedNodeCount = nodes.filter((node) => node.status === "degraded").length;
+    const unavailableNodeCount = nodes.filter(
+      (node) => node.status === "unavailable"
+    ).length;
+    const status: HubHealthResult["status"] =
+      healthyNodeCount === nodes.length
+        ? "ok"
+        : healthyNodeCount > 0
+          ? "degraded"
+          : "unavailable";
+    const projectCount = this.registry.listProjects().length;
+    const capabilities: HubHealthResult["capabilities"] = [
+      {
+        id: "hub_routing",
+        available: true,
+        scope: "mcp_tool_semantics",
+        evidence: "static_configured_route_snapshot",
+        verification: "automated_hub_contract"
+      },
+      ...TOOL_CAPABILITY_IDS.map((id) => {
+        const readOnlyBlocked =
+          this.config.readOnly && MUTATION_DEPENDENT_CAPABILITIES.has(id);
+        const available =
+          id === "project_registry"
+            ? true
+            : !readOnlyBlocked && healthyNodeCount > 0;
+        const evidence = readOnlyBlocked
+          ? "disabled_by_hub_read_only_staging_mode"
+          : id === "project_registry"
+            ? "configured_project_allowlist"
+            : healthyNodeCount > 0
+              ? "at_least_one_node_passed_contract_and_backend_and_project_probe"
+              : "no_healthy_node";
         return {
-          nodeId: probe.nodeId,
-          nodeName: probe.nodeName,
-          status: probe.status,
-          projectCount: configuredCount,
-          availableProjectCount: availableCount,
-          issue: probe.issue
+          id,
+          available,
+          scope: "mcp_tool_semantics",
+          evidence,
+          verification: "automated_hub_contract" as const
         };
-      });
-      const partial =
-        projects.some((project) => !project.available) ||
-        nodes.some((node) => node.status !== "available");
-      return {
-        projects,
-        partial,
-        nodes,
-        limitations: partial ? ["some_nodes_or_projects_are_not_available"] : []
-      };
-    } finally {
-      combined.dispose();
+      }),
+      {
+        id: NATIVE_PERMISSION_CAPABILITY_ID,
+        available: healthyNodeCount > 0,
+        scope: "native_permission_enforcement",
+        evidence:
+          healthyNodeCount > 0
+            ? "at_least_one_node_passed_contract_and_backend_probe_native_permissions_remain_at_node"
+            : "no_healthy_node",
+        verification: "automated_hub_contract" as const
+      }
+    ];
+    return {
+      ok: true,
+      mode: "hub",
+      readOnly: this.config.readOnly,
+      mutationToolsEnabled: !this.config.readOnly,
+      gateway: { name: "opencode-mcp-gateway-hub", version: "0.1.0" },
+      authMode: this.config.auth.mode,
+      status,
+      nodes,
+      summary: {
+        nodeCount: nodes.length,
+        healthyNodeCount,
+        degradedNodeCount,
+        unavailableNodeCount,
+        projectCount
+      },
+      capabilities,
+      verification: {
+        automated: [
+          "shared_tool_catalog_and_route_contract_tests",
+          "authenticated_node_contract_and_envelope_validation_tests",
+          "bounded_io_timeout_and_failure_isolation_tests"
+        ],
+        liveHubAcceptance: "not_claimed"
+      },
+      limitations: [...HUB_LIMITATIONS]
+    };
+  }
+
+  private buildProjectsResult(probes: NodeProbe[]): HubProjectsResult {
+    const probeByNode = new Map(
+      probes.map((probe) => [probe.state.config.nodeId, probe])
+    );
+    const projects: HubProjectsResult["projects"] = [];
+    for (const configured of this.registry.listProjects()) {
+      const probe = probeByNode.get(configured.node.nodeId);
+      const result = probe?.projects.get(configured.projectId);
+      if (!probe || !result) {
+        projects.push({
+          id: configured.projectId,
+          name: configured.name,
+          available: false,
+          nodeId: configured.node.nodeId,
+          nodeName: configured.node.name,
+          status: "offline",
+          issue: "node_not_probed"
+        });
+      } else {
+        projects.push({
+          id: configured.projectId,
+          name: configured.name,
+          available: result.available,
+          nodeId: configured.node.nodeId,
+          nodeName: configured.node.name,
+          status: result.available
+            ? "available"
+            : probe.projectStatus === "offline"
+              ? "offline"
+              : "limited",
+          issue: result.issue
+        });
+      }
     }
+    const nodes: HubProjectsResult["nodes"] = probes.map((probe) => ({
+      nodeId: probe.state.config.nodeId,
+      nodeName: probe.state.config.name,
+      status: probe.projectStatus,
+      projectCount: probe.state.config.projects.length,
+      availableProjectCount: [...probe.projects.values()].filter(
+        (project) => project.available
+      ).length,
+      issue: probe.projectIssue
+    }));
+    const partial =
+      projects.some((project) => !project.available) ||
+      nodes.some((node) => node.status !== "available");
+    return {
+      projects,
+      partial,
+      nodes,
+      limitations: partial ? ["some_nodes_or_projects_are_not_available"] : []
+    };
   }
 
   private async dispatchProjectTool(
@@ -550,6 +611,13 @@ export class HubRuntime {
     args: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<JsonObject> {
+    if (this.config.readOnly && WRITE_TOOL_NAMES.has(toolName)) {
+      throw new ToolError(
+        "UNSUPPORTED",
+        "Hub is configured read-only for staging; mutation tools are disabled before node dispatch until an explicit writable cutover.",
+        false
+      );
+    }
     const rawProjectId = args.projectId;
     if (
       typeof rawProjectId !== "string" ||
@@ -605,7 +673,7 @@ export class HubRuntime {
     outcome: NodeRawToolOutcome
   ): JsonObject {
     if (outcome.kind === "tool_error") {
-      if (this.serializedContainsProtected(outcome.error)) {
+      if (this.containsProtectedData(outcome.error)) {
         throw this.malformedOutcomeError(state, toolName);
       }
       const code = outcome.error.code;
@@ -623,7 +691,7 @@ export class HubRuntime {
     } catch {
       throw this.malformedOutcomeError(state, toolName);
     }
-    if (this.serializedContainsProtected(data)) {
+    if (this.containsProtectedData(data)) {
       throw this.malformedOutcomeError(state, toolName);
     }
     return data as JsonObject;
@@ -748,236 +816,262 @@ export class HubRuntime {
     }
   }
 
-  private async probeNodeHealth(
+  private async probeNode(
     state: NodeState,
     deadlineAt: number,
     signal: AbortSignal
-  ): Promise<NodeHealthProbe> {
+  ): Promise<NodeProbe> {
     if (this.closed) {
-      return this.failedHealthProbe(state, false, false, "node_cancelled");
+      return this.failedProbe(state, {
+        reachable: false,
+        authenticated: false,
+        compatible: false,
+        version: null,
+        backend: null,
+        healthStatus: "unavailable",
+        healthFailure: "node_cancelled",
+        projectStatus: "offline",
+        projectIssue: "node_cancelled"
+      });
     }
     const release = this.acquireNode(state);
     if (!release) {
-      return this.failedHealthProbe(state, false, false, "node_busy");
+      return this.failedProbe(state, {
+        reachable: false,
+        authenticated: false,
+        compatible: false,
+        version: null,
+        backend: null,
+        healthStatus: "unavailable",
+        healthFailure: "node_busy",
+        projectStatus: "offline",
+        projectIssue: "node_busy"
+      });
     }
-    let reachable = false;
-    let authenticated = false;
-    let compatible = false;
-    let version: string | null = null;
     try {
       let handshake;
       try {
         handshake = await state.client.verifyContract(deadlineAt, signal, true);
       } catch (error) {
+        state.client.invalidateContract();
         if (error instanceof HubNodeClientError) {
-          return {
-            nodeId: state.config.nodeId,
-            nodeName: state.config.name,
-            status: "unavailable",
+          const issue = categoryFailure(error.category);
+          return this.failedProbe(state, {
             reachable: error.reachable,
             authenticated: error.authenticated,
             compatible: false,
             version: null,
             backend: null,
-            projectCount: state.config.projects.length,
-            failureCategory: categoryFailure(error.category)
-          };
+            healthStatus: "unavailable",
+            healthFailure: issue,
+            projectStatus: "offline",
+            projectIssue: issue
+          });
         }
-        return this.failedHealthProbe(state, false, false, "node_protocol");
+        return this.failedProbe(state, {
+          reachable: false,
+          authenticated: false,
+          compatible: false,
+          version: null,
+          backend: null,
+          healthStatus: "unavailable",
+          healthFailure: "node_protocol",
+          projectStatus: "offline",
+          projectIssue: "node_protocol"
+        });
       }
-      reachable = true;
-      authenticated = true;
-      compatible = true;
-      version = handshake.gatewayVersion;
+      const reachable = true;
+      const authenticated = true;
+      const compatible = true;
+      const version = handshake.gatewayVersion;
 
-      let outcome: NodeRawToolOutcome;
+      let healthOutcome: NodeRawToolOutcome;
       try {
-        outcome = await state.client.callVerifiedTool(
+        healthOutcome = await state.client.callVerifiedTool(
           "bridge_health",
           {},
           { deadlineAt, signal }
         );
       } catch (error) {
         state.client.invalidateContract();
-        if (error instanceof HubNodeClientError) {
-          return {
-            nodeId: state.config.nodeId,
-            nodeName: state.config.name,
-            status: "degraded",
-            reachable,
-            authenticated,
-            compatible,
-            version,
-            backend: null,
-            projectCount: state.config.projects.length,
-            failureCategory: categoryFailure(error.category)
-          };
-        }
-        return this.failedHealthProbe(state, true, true, "node_protocol", version);
-      }
-      if (outcome.kind === "tool_error") {
-        state.client.invalidateContract();
-        return {
-          nodeId: state.config.nodeId,
-          nodeName: state.config.name,
-          status: "degraded",
+        const issue =
+          error instanceof HubNodeClientError
+            ? categoryFailure(error.category)
+            : "node_protocol";
+        return this.failedProbe(state, {
           reachable,
           authenticated,
           compatible,
           version,
           backend: null,
-          projectCount: state.config.projects.length,
-          failureCategory: "node_health_error"
-        };
+          healthStatus: "degraded",
+          healthFailure: issue,
+          projectStatus: "limited",
+          projectIssue: issue
+        });
       }
-      if (this.serializedContainsProtected(outcome.structuredContent)) {
+      if (healthOutcome.kind === "tool_error") {
         state.client.invalidateContract();
-        return {
-          nodeId: state.config.nodeId,
-          nodeName: state.config.name,
-          status: "degraded",
+        return this.failedProbe(state, {
           reachable,
           authenticated,
           compatible,
           version,
           backend: null,
-          projectCount: state.config.projects.length,
-          failureCategory: "node_protocol"
-        };
+          healthStatus: "degraded",
+          healthFailure: "node_health_error",
+          projectStatus: "limited",
+          projectIssue: "node_health_error"
+        });
       }
-      const parsed = nodeHealthResultSchema.safeParse(outcome.structuredContent);
-      if (!parsed.success) {
+      if (this.containsProtectedData(healthOutcome.structuredContent)) {
         state.client.invalidateContract();
-        return {
-          nodeId: state.config.nodeId,
-          nodeName: state.config.name,
-          status: "degraded",
+        return this.failedProbe(state, {
           reachable,
           authenticated,
           compatible,
           version,
           backend: null,
-          projectCount: state.config.projects.length,
-          failureCategory: "node_protocol"
-        };
+          healthStatus: "degraded",
+          healthFailure: "node_protocol",
+          projectStatus: "limited",
+          projectIssue: "node_protocol"
+        });
+      }
+      const parsedHealth = nodeHealthResultSchema.safeParse(
+        healthOutcome.structuredContent
+      );
+      if (!parsedHealth.success) {
+        state.client.invalidateContract();
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend: null,
+          healthStatus: "degraded",
+          healthFailure: "node_protocol",
+          projectStatus: "limited",
+          projectIssue: "node_protocol"
+        });
       }
       const backend = {
-        available: parsed.data.backend.available,
-        compatible: parsed.data.backend.compatible,
-        version: parsed.data.backend.version ?? null
+        available: parsedHealth.data.backend.available,
+        compatible: parsedHealth.data.backend.compatible,
+        version: parsedHealth.data.backend.version ?? null
       };
-      const healthy = backend.available && backend.compatible;
-      return {
-        nodeId: state.config.nodeId,
-        nodeName: state.config.name,
-        status: healthy ? "ok" : "degraded",
-        reachable,
-        authenticated,
-        compatible,
-        version,
-        backend,
-        projectCount: state.config.projects.length,
-        failureCategory: healthy
-          ? null
-          : !backend.available
-            ? "backend_unavailable"
-            : "backend_incompatible"
-      };
-    } finally {
-      release();
-    }
-  }
-
-  private failedHealthProbe(
-    state: NodeState,
-    reachable: boolean,
-    authenticated: boolean,
-    failureCategory: string,
-    version: string | null = null
-  ): NodeHealthProbe {
-    return {
-      nodeId: state.config.nodeId,
-      nodeName: state.config.name,
-      status: reachable && authenticated ? "degraded" : "unavailable",
-      reachable,
-      authenticated,
-      compatible: version !== null,
-      version,
-      backend: null,
-      projectCount: state.config.projects.length,
-      failureCategory
-    };
-  }
-
-  private async probeNodeProjects(
-    state: NodeState,
-    deadlineAt: number,
-    signal: AbortSignal
-  ): Promise<NodeProjectProbe> {
-    if (this.closed) {
-      return this.failedProjectProbe(state, "offline", "node_cancelled");
-    }
-    const release = this.acquireNode(state);
-    if (!release) {
-      return this.failedProjectProbe(state, "offline", "node_busy");
-    }
-    try {
-      try {
-        await state.client.verifyContract(deadlineAt, signal, true);
-      } catch (error) {
-        if (error instanceof HubNodeClientError) {
-          return this.failedProjectProbe(
-            state,
-            "offline",
-            categoryFailure(error.category)
-          );
-        }
-        return this.failedProjectProbe(state, "offline", "node_protocol");
+      if (!backend.available || !backend.compatible) {
+        const issue = !backend.available
+          ? "backend_unavailable"
+          : "backend_incompatible";
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          healthStatus: "degraded",
+          healthFailure: issue,
+          projectStatus: "limited",
+          projectIssue: issue
+        });
       }
-      let outcome: NodeRawToolOutcome;
+
+      let projectsOutcome: NodeRawToolOutcome;
       try {
-        outcome = await state.client.callVerifiedTool(
+        projectsOutcome = await state.client.callVerifiedTool(
           "list_projects",
           {},
           { deadlineAt, signal }
         );
       } catch (error) {
         state.client.invalidateContract();
-        if (error instanceof HubNodeClientError) {
-          return this.failedProjectProbe(
-            state,
-            "limited",
-            categoryFailure(error.category)
-          );
-        }
-        return this.failedProjectProbe(state, "limited", "node_protocol");
+        const issue =
+          error instanceof HubNodeClientError
+            ? categoryFailure(error.category)
+            : "node_protocol";
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          healthStatus: "degraded",
+          healthFailure: issue,
+          projectStatus: "limited",
+          projectIssue: issue
+        });
       }
-      if (outcome.kind === "tool_error") {
+      if (projectsOutcome.kind === "tool_error") {
         state.client.invalidateContract();
-        return this.failedProjectProbe(state, "limited", "node_project_list_error");
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          healthStatus: "degraded",
+          healthFailure: "node_project_list_error",
+          projectStatus: "limited",
+          projectIssue: "node_project_list_error"
+        });
       }
-      if (this.serializedContainsProtected(outcome.structuredContent)) {
+      if (this.containsProtectedData(projectsOutcome.structuredContent)) {
         state.client.invalidateContract();
-        return this.failedProjectProbe(state, "limited", "project_list_invalid");
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          healthStatus: "degraded",
+          healthFailure: "project_list_invalid",
+          projectStatus: "limited",
+          projectIssue: "project_list_invalid"
+        });
       }
-      const parsed = nodeListProjectsResultSchema.safeParse(outcome.structuredContent);
-      if (!parsed.success) {
+      const parsedProjects = nodeListProjectsResultSchema.safeParse(
+        projectsOutcome.structuredContent
+      );
+      if (!parsedProjects.success) {
         state.client.invalidateContract();
-        return this.failedProjectProbe(state, "limited", "project_list_invalid");
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          healthStatus: "degraded",
+          healthFailure: "project_list_invalid",
+          projectStatus: "limited",
+          projectIssue: "project_list_invalid"
+        });
       }
       const counts = new Map<string, number>();
-      for (const entry of parsed.data.projects) {
+      for (const entry of parsedProjects.data.projects) {
         counts.set(entry.id, (counts.get(entry.id) ?? 0) + 1);
       }
       if ([...counts.values()].some((count) => count > 1)) {
         state.client.invalidateContract();
-        return this.failedProjectProbe(state, "limited", "duplicate_project_entry");
+        return this.failedProbe(state, {
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          healthStatus: "degraded",
+          healthFailure: "duplicate_project_entry",
+          projectStatus: "limited",
+          projectIssue: "duplicate_project_entry"
+        });
       }
       const projectResults = new Map<string, { available: boolean; issue: string | null }>();
       let allAvailable = true;
       let firstIssue: string | null = null;
       for (const project of state.config.projects) {
-        const entry = parsed.data.projects.find((item) => item.id === project.projectId);
+        const entry = parsedProjects.data.projects.find(
+          (item) => item.id === project.projectId
+        );
         if (!entry) {
           projectResults.set(project.projectId, {
             available: false,
@@ -997,10 +1091,21 @@ export class HubRuntime {
         }
       }
       return {
-        nodeId: state.config.nodeId,
-        nodeName: state.config.name,
-        status: allAvailable ? "available" : "limited",
-        issue: firstIssue,
+        state,
+        health: {
+          nodeId: state.config.nodeId,
+          nodeName: state.config.name,
+          status: allAvailable ? "ok" : "degraded",
+          reachable,
+          authenticated,
+          compatible,
+          version,
+          backend,
+          projectCount: state.config.projects.length,
+          failureCategory: allAvailable ? null : firstIssue
+        },
+        projectStatus: allAvailable ? "available" : "limited",
+        projectIssue: firstIssue,
         projects: projectResults
       };
     } finally {
@@ -1008,20 +1113,43 @@ export class HubRuntime {
     }
   }
 
-  private failedProjectProbe(
+  private failedProbe(
     state: NodeState,
-    status: "limited" | "offline",
-    issue: string
-  ): NodeProjectProbe {
+    fields: {
+      reachable: boolean;
+      authenticated: boolean;
+      compatible: boolean;
+      version: string | null;
+      backend: NodeHealthProbe["backend"];
+      healthStatus: NodeHealthProbe["status"];
+      healthFailure: string | null;
+      projectStatus: "available" | "limited" | "offline";
+      projectIssue: string | null;
+    }
+  ): NodeProbe {
     const projects = new Map<string, { available: boolean; issue: string | null }>();
     for (const project of state.config.projects) {
-      projects.set(project.projectId, { available: false, issue });
+      projects.set(project.projectId, {
+        available: false,
+        issue: fields.projectIssue
+      });
     }
     return {
-      nodeId: state.config.nodeId,
-      nodeName: state.config.name,
-      status,
-      issue,
+      state,
+      health: {
+        nodeId: state.config.nodeId,
+        nodeName: state.config.name,
+        status: fields.healthStatus,
+        reachable: fields.reachable,
+        authenticated: fields.authenticated,
+        compatible: fields.compatible,
+        version: fields.version,
+        backend: fields.backend,
+        projectCount: state.config.projects.length,
+        failureCategory: fields.healthFailure
+      },
+      projectStatus: fields.projectStatus,
+      projectIssue: fields.projectIssue,
       projects
     };
   }
@@ -1064,19 +1192,40 @@ export class HubRuntime {
     };
   }
 
-  private serializedContainsProtected(value: unknown): boolean {
-    let serialized: string;
+  private containsProtectedData(value: unknown): boolean {
+    const variants = [
+      ...new Set(
+        this.protectedStrings.flatMap((secret) => {
+          const encoded = JSON.stringify(secret);
+          const serializedForm =
+            typeof encoded === "string" ? encoded.slice(1, -1) : secret;
+          return serializedForm !== secret ? [secret, serializedForm] : [secret];
+        })
+      )
+    ];
+    const seen = new WeakSet<object>();
+    const visit = (current: unknown, depth: number): boolean => {
+      if (depth > 64) return true;
+      if (typeof current === "string") {
+        return variants.some((variant) => current.includes(variant));
+      }
+      if (current === null || typeof current !== "object") return false;
+      if (seen.has(current)) return false;
+      seen.add(current);
+      if (Array.isArray(current)) {
+        return current.some((entry) => visit(entry, depth + 1));
+      }
+      for (const [key, entry] of Object.entries(current)) {
+        if (variants.some((variant) => key.includes(variant))) return true;
+        if (visit(entry, depth + 1)) return true;
+      }
+      return false;
+    };
     try {
-      const result = JSON.stringify(value);
-      if (typeof result !== "string") return true;
-      serialized = result;
+      return visit(value, 0);
     } catch {
       return true;
     }
-    for (const protectedValue of this.protectedStrings) {
-      if (serialized.includes(protectedValue)) return true;
-    }
-    return false;
   }
 }
 

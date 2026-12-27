@@ -47,9 +47,11 @@ export function makeHubConfigObject(options: {
   auth?: Record<string, unknown>;
   host?: string;
   allowedHosts?: string[];
+  readOnly?: boolean;
 }): Record<string, unknown> {
   return {
     mode: "hub",
+    readOnly: options.readOnly ?? false,
     server: {
       host: options.host ?? "127.0.0.1",
       port: options.port ?? 8788,
@@ -71,6 +73,7 @@ export async function makeRuntimeHubConfig(options: {
   port?: number;
   auth?: Record<string, unknown>;
   instructionsText?: string;
+  readOnly?: boolean;
 }): Promise<HubConfig> {
   const port = options.port ?? (await freePort());
   const raw = makeHubConfigObject({ ...options, port });
@@ -86,6 +89,7 @@ export async function makeRuntimeHubConfig(options: {
     : loadInstructions(undefined, undefined, DEFAULT_HUB_INSTRUCTIONS_PATH);
   return {
     mode: "hub",
+    readOnly: validated.readOnly,
     server: {
       host: (raw.server as { host: string }).host,
       port,

@@ -37,23 +37,26 @@ const NODE_HEALTH_OK = {
 
 function toolCallHandler(
   nodeToken: string,
-  tools: FakeNodeTools
+  tools: FakeNodeTools,
+  configuredProjects: Array<{ projectId: string; name: string }>
 ): NonNullable<Parameters<typeof startFakeNode>[0]["toolCall"]> {
   return (body) => {
+    void nodeToken;
     const params = (body.params ?? {}) as {
       name?: string;
       arguments?: Record<string, unknown>;
     };
     if (params.name === "bridge_health") {
-      const value = tools.health?.() ?? {
-        ...NODE_HEALTH_OK,
-        limitations: [nodeToken]
-      };
+      const value = tools.health?.() ?? NODE_HEALTH_OK;
       return { body: jsonRpcSuccess(body.id, toolSuccessBody(value)) };
     }
     if (params.name === "list_projects") {
       const value = tools.projects?.() ?? {
-        projects: []
+        projects: configuredProjects.map((project) => ({
+          id: project.projectId,
+          name: project.name,
+          available: true
+        }))
       };
       return { body: jsonRpcSuccess(body.id, toolSuccessBody(value)) };
     }
@@ -82,7 +85,7 @@ async function makeRuntime(
       fake = await startFakeNode({
         token,
         initialize: spec.initialize,
-        toolCall: toolCallHandler(token, spec.tools ?? {})
+        toolCall: toolCallHandler(token, spec.tools ?? {}, spec.projects)
       });
       handles.push(fake);
       fakeNodes.push(fake);
@@ -181,6 +184,13 @@ describe("Hub health and project aggregation edge cases", () => {
     ]);
     expect(JSON.stringify(projects)).not.toContain("extra-node-project");
     expect(JSON.stringify(projects)).not.toContain(config.nodes[0]!.token);
+    const degradedHealth = await runtime.getHealth();
+    expect(degradedHealth.status).toBe("degraded");
+    expect(degradedHealth.nodes[0]).toMatchObject({
+      status: "degraded",
+      failureCategory: "project_missing"
+    });
+    expect(degradedHealth.nodes[1]).toMatchObject({ status: "ok" });
 
     const duplicate = await makeRuntime([
       {
@@ -203,6 +213,10 @@ describe("Hub health and project aggregation edge cases", () => {
       issue: "duplicate_project_entry"
     });
     expect(duplicateResult.partial).toBe(true);
+    expect((await duplicate.runtime.getHealth()).nodes[0]).toMatchObject({
+      status: "degraded",
+      failureCategory: "duplicate_project_entry"
+    });
 
     const malformed = await makeRuntime([
       {
@@ -223,6 +237,10 @@ describe("Hub health and project aggregation edge cases", () => {
       available: false,
       status: "limited",
       issue: "project_list_invalid"
+    });
+    expect((await malformed.runtime.getHealth()).nodes[0]).toMatchObject({
+      status: "degraded",
+      failureCategory: "project_list_invalid"
     });
 
     const secretNodeToken = "secret-project-node-token-0123456789abcdef";
@@ -520,5 +538,80 @@ describe("Hub health and project aggregation edge cases", () => {
     });
     expect(health.capabilities.every((capability) => !capability.available || capability.id === "hub_routing" || capability.id === "project_registry")).toBe(true);
     expect(health.verification.liveHubAcceptance).toBe("not_claimed");
+  });
+
+  it("requires backend readiness for project availability and probes each node once in getStatus", async () => {
+    const unhealthy = await makeRuntime([
+      {
+        projects: [{ projectId: "project-down", name: "Project Down" }],
+        tools: {
+          health: () => ({
+            ...NODE_HEALTH_OK,
+            backend: { available: false, compatible: false }
+          }),
+          projects: () => ({
+            projects: [
+              { id: "project-down", name: "Project Down", available: true }
+            ]
+          })
+        }
+      }
+    ]);
+    const unhealthyStatus = await unhealthy.runtime.getStatus();
+    expect(unhealthyStatus.health.status).toBe("unavailable");
+    expect(unhealthyStatus.health.nodes[0]).toMatchObject({
+      status: "degraded",
+      failureCategory: "backend_unavailable",
+      backend: { available: false, compatible: false, version: null }
+    });
+    expect(unhealthyStatus.projects.projects[0]).toMatchObject({
+      id: "project-down",
+      available: false,
+      status: "limited",
+      issue: "backend_unavailable"
+    });
+    expect(unhealthyStatus.projects.nodes[0]).toMatchObject({
+      status: "limited",
+      availableProjectCount: 0,
+      issue: "backend_unavailable"
+    });
+    expect(unhealthyStatus.projects.partial).toBe(true);
+    const unhealthyMethods = unhealthy.fakeNodes[0]!.requests.map(
+      (request) => (request.body as { method?: string } | undefined)?.method
+    );
+    expect(unhealthyMethods.filter((method) => method === "initialize")).toHaveLength(1);
+    expect(
+      unhealthy.fakeNodes[0]!.requests.filter(
+        (request) =>
+          (request.body as { method?: string; params?: { name?: string } } | undefined)
+            ?.method === "tools/call" &&
+          (
+            request.body as { params?: { name?: string } }
+          ).params?.name === "list_projects"
+      )
+    ).toHaveLength(0);
+
+    const healthy = await makeRuntime([
+      {
+        projects: [{ projectId: "project-up", name: "Project Up" }]
+      }
+    ]);
+    const healthyStatus = await healthy.runtime.getStatus();
+    expect(healthyStatus.health.status).toBe("ok");
+    expect(healthyStatus.projects.projects[0]).toMatchObject({
+      id: "project-up",
+      available: true,
+      status: "available"
+    });
+    expect(healthyStatus.projects.partial).toBe(false);
+    expect(healthyStatus.health.nodes[0]).toMatchObject({
+      status: "ok",
+      failureCategory: null
+    });
+    const healthyMethods = healthy.fakeNodes[0]!.requests.map(
+      (request) => (request.body as { method?: string } | undefined)?.method
+    );
+    expect(healthyMethods.filter((method) => method === "initialize")).toHaveLength(1);
+    expect(healthyMethods.filter((method) => method === "tools/call")).toHaveLength(2);
   });
 });

@@ -13,7 +13,7 @@ Usage:
       [--force] [--dry-run]
 
   node scripts/hub-node-enroll.mjs add --hub-config <path>
-      --node-id <stable-id> --name <display-name> --endpoint <http://loopback:port/mcp>
+      --node-id <stable-id> --name <display-name> --endpoint <http://literal-loopback:port/mcp>
       --project <projectId=Display Name> [--project ...]
       (--token-file <protected-token-file> | --node-config <protected-node-config>)
       [--backup <protected-backup-file>] [--dry-run]
@@ -24,35 +24,10 @@ Usage:
   node scripts/hub-node-enroll.mjs check --hub-config <path>
   node scripts/hub-node-enroll.mjs help
 
-The helper only edits protected config files; it never prints tokens, auto-registers
-nodes, discovers secrets, creates tunnels, or installs OS services.
+The helper only edits protected config files with strict per-command options,
+exclusive config lock for read-modify-write, transactional token export cleanup,
+no token printing, no silent overwrite and no tunnel/service/registration actions.
 `;
-
-function parseArgs(argv) {
-  const flags = {};
-  const repeatable = { project: [] };
-  for (let index = 0; index < argv.length; index += 1) {
-    const raw = argv[index];
-    if (!raw || !raw.startsWith("--")) {
-      throw new Error(`Unexpected argument: ${raw ?? ""}`);
-    }
-    const key = raw.slice(2);
-    if (key === "force" || key === "dry-run") {
-      flags[key] = true;
-      continue;
-    }
-    const next = argv[index + 1];
-    if (next === undefined || next.startsWith("--")) {
-      throw new Error(`Option --${key} requires a value`);
-    }
-    index += 1;
-    if (key === "project") repeatable.project.push(next);
-    else if (Object.prototype.hasOwnProperty.call(flags, key)) {
-      throw new Error(`Option --${key} may only be specified once`);
-    } else flags[key] = next;
-  }
-  return { flags, projects: repeatable.project };
-}
 
 async function pathExists(path) {
   try {
@@ -87,7 +62,7 @@ function parseProjectSpec(spec, mode) {
   };
 }
 
-function requireFlag(flags, name) {
+function requireStringFlag(flags, name) {
   const value = flags[name];
   if (typeof value !== "string" || value.length === 0) {
     throw new Error(`Missing required option --${name}`);
@@ -97,23 +72,15 @@ function requireFlag(flags, name) {
 
 async function loadModules() {
   try {
-    const [secure, enroll, config, gateway] = await Promise.all([
+    const [secure, enroll, config] = await Promise.all([
       import("../dist/security/secure-file.js"),
       import("../dist/hub/enroll.js"),
-      import("../dist/hub/config.js"),
-      import("../dist/config/gateway.js")
+      import("../dist/hub/config.js")
     ]);
-    return { secure, enroll, config, gateway };
+    return { secure, enroll, config };
   } catch {
     throw new Error("Run `pnpm run build` before using this helper");
   }
-}
-
-async function backupProtected(secure, sourceText, backupPath) {
-  if (await pathExists(backupPath)) {
-    throw new Error(`Backup path already exists: ${backupPath}`);
-  }
-  await secure.createProtectedFile(backupPath, sourceText);
 }
 
 async function main() {
@@ -123,19 +90,15 @@ async function main() {
     console.log(HELP);
     return;
   }
-  const { flags, projects: projectSpecs } = parseArgs(argv.slice(1));
   const modules = await loadModules();
   const { secure, enroll, config } = modules;
+  const { flags, projects: projectSpecs } = enroll.parseEnrollmentCliArgs(
+    command,
+    argv.slice(1)
+  );
 
   if (command === "init-node") {
-    const configPath = resolve(requireFlag(flags, "config"));
-    const existing = await pathExists(configPath);
-    if (existing && !flags.force) {
-      throw new Error(
-        `Config already exists: ${configPath}. Use --force to replace a protected config explicitly.`
-      );
-    }
-    if (existing) await secure.verifyProtectedFile(configPath);
+    const configPath = resolve(requireStringFlag(flags, "config"));
     if (projectSpecs.length === 0) {
       throw new Error("At least one --project id=Name=/absolute/dir is required");
     }
@@ -152,19 +115,29 @@ async function main() {
         ? { opencodeBaseUrl: flags["opencode-url"] }
         : {}),
       ...(typeof flags.host === "string" ? { host: flags.host } : {}),
-      ...(typeof flags.port === "string"
-        ? { port: Number(flags.port) }
-        : {}),
+      ...(typeof flags.port === "string" ? { port: Number(flags.port) } : {}),
       ...(allowedHosts ? { allowedHosts } : {})
     });
-    const token = raw.auth.token;
     const tokenOut =
-      typeof flags["token-out"] === "string" ? resolve(flags["token-out"]) : undefined;
-    if (tokenOut === configPath) {
-      throw new Error("--token-out must be a different file from --config");
-    }
-    if (tokenOut && (await pathExists(tokenOut))) {
-      throw new Error(`Token output already exists: ${tokenOut}`);
+      typeof flags["token-out"] === "string"
+        ? resolve(flags["token-out"])
+        : undefined;
+    if (flags["dry-run"]) {
+      const exists = await pathExists(configPath);
+      if (exists && !flags.force) {
+        throw new Error(
+          `Config already exists: ${configPath}. Use --force to replace a protected config explicitly.`
+        );
+      }
+      if (exists) await secure.verifyProtectedFile(configPath);
+      if (tokenOut) {
+        if (tokenOut === configPath) {
+          throw new Error("--token-out must be a different file from --config");
+        }
+        if (await pathExists(tokenOut)) {
+          throw new Error(`Token output already exists: ${tokenOut}`);
+        }
+      }
     }
     console.log(`Node config path: ${configPath}`);
     console.log(`Projects: ${raw.projects.map((project) => project.id).join(", ")}`);
@@ -174,31 +147,35 @@ async function main() {
       console.log("Dry run: no config or token file written");
       return;
     }
-    const content = JSON.stringify(raw, null, 2) + "\n";
-    if (existing) await secure.replaceProtectedFile(configPath, content);
-    else await secure.createProtectedFile(configPath, content);
-    if (tokenOut) {
-      await secure.createProtectedFile(tokenOut, `${token}\n`);
-    }
+    await enroll.writeProtectedNodeConfig(configPath, raw, {
+      ...(flags.force ? { force: true } : {}),
+      ...(tokenOut ? { tokenOut } : {})
+    });
     console.log("Protected node config written; token values were not printed.");
     return;
   }
 
   if (command === "add") {
-    const hubConfigPath = resolve(requireFlag(flags, "hub-config"));
-    const nodeId = requireFlag(flags, "node-id");
-    const name = requireFlag(flags, "name");
-    const endpoint = requireFlag(flags, "endpoint");
+    const hubConfigPath = resolve(requireStringFlag(flags, "hub-config"));
+    const nodeId = requireStringFlag(flags, "node-id");
+    const name = requireStringFlag(flags, "name");
+    const endpoint = requireStringFlag(flags, "endpoint");
     if (projectSpecs.length === 0) {
       throw new Error("At least one --project projectId=DisplayName is required");
     }
-    const projects = projectSpecs.map((spec) => parseProjectSpec(spec, "hub"));
+    const hasTokenFile = typeof flags["token-file"] === "string";
+    const hasNodeConfig = typeof flags["node-config"] === "string";
+    if (hasTokenFile === hasNodeConfig) {
+      throw new Error("Provide exactly one of --token-file or --node-config");
+    }
     let token;
-    if (typeof flags["token-file"] === "string") {
-      token = secure.readProtectedFileSync(resolve(flags["token-file"])).trim();
-    } else if (typeof flags["node-config"] === "string") {
+    if (hasTokenFile) {
+      token = secure
+        .readProtectedFileSync(resolve(String(flags["token-file"])))
+        .trim();
+    } else {
       const nodeConfig = JSON.parse(
-        secure.readProtectedFileSync(resolve(flags["node-config"]))
+        secure.readProtectedFileSync(resolve(String(flags["node-config"])))
       );
       if (
         !nodeConfig ||
@@ -209,70 +186,85 @@ async function main() {
         throw new Error("Node config must contain a bearer auth.token");
       }
       token = nodeConfig.auth.token;
-    } else {
-      throw new Error("Provide --token-file or --node-config");
     }
-    const currentText = secure.readProtectedFileSync(hubConfigPath);
-    const result = enroll.addHubNode(JSON.parse(currentText), {
-      nodeId,
-      name,
-      endpoint,
-      token,
-      projects
-    });
-    if (!result.changed) {
-      console.log(`Node ${nodeId} is already enrolled with identical settings (no-op).`);
-      return;
-    }
-    console.log(`Node ID: ${nodeId}`);
-    console.log(`Endpoint: ${endpoint}`);
-    console.log(`Projects: ${projects.map((project) => project.projectId).join(", ")}`);
+    const projects = projectSpecs.map((spec) => parseProjectSpec(spec, "hub"));
+    const input = { nodeId, name, endpoint, token, projects };
+    const printPlan = () => {
+      console.log(`Node ID: ${nodeId}`);
+      console.log(`Endpoint: ${endpoint}`);
+      console.log(
+        `Projects: ${projects.map((project) => project.projectId).join(", ")}`
+      );
+    };
     if (flags["dry-run"]) {
+      const current = JSON.parse(secure.readProtectedFileSync(hubConfigPath));
+      const result = enroll.addHubNode(current, input);
+      if (!result.changed) {
+        console.log(
+          `Node ${nodeId} is already enrolled with identical settings (no-op).`
+        );
+        return;
+      }
+      printPlan();
       console.log("Dry run: no Hub config written");
       return;
     }
-    if (typeof flags.backup === "string") {
-      await backupProtected(secure, currentText, resolve(flags.backup));
-    }
-    await secure.replaceProtectedFile(
+    const result = await enroll.updateProtectedHubConfig(
       hubConfigPath,
-      JSON.stringify(result.value, null, 2) + "\n"
+      (current) => enroll.addHubNode(current, input),
+      typeof flags.backup === "string"
+        ? { backupPath: resolve(flags.backup) }
+        : {}
     );
+    if (!result.changed) {
+      console.log(
+        `Node ${nodeId} is already enrolled with identical settings (no-op).`
+      );
+      return;
+    }
+    printPlan();
     console.log("Protected Hub config updated; token values were not printed.");
     return;
   }
 
   if (command === "remove") {
-    const hubConfigPath = resolve(requireFlag(flags, "hub-config"));
-    const nodeId = requireFlag(flags, "node-id");
-    const currentText = secure.readProtectedFileSync(hubConfigPath);
-    const result = enroll.removeHubNode(JSON.parse(currentText), nodeId);
+    const hubConfigPath = resolve(requireStringFlag(flags, "hub-config"));
+    const nodeId = requireStringFlag(flags, "node-id");
+    if (flags["dry-run"]) {
+      const current = JSON.parse(secure.readProtectedFileSync(hubConfigPath));
+      const result = enroll.removeHubNode(current, nodeId);
+      if (!result.changed) {
+        console.log(`Node ${nodeId} is not configured (no-op).`);
+        return;
+      }
+      console.log(`Dry run: would remove node ${nodeId}`);
+      return;
+    }
+    const result = await enroll.updateProtectedHubConfig(
+      hubConfigPath,
+      (current) => enroll.removeHubNode(current, nodeId),
+      typeof flags.backup === "string"
+        ? { backupPath: resolve(flags.backup) }
+        : {}
+    );
     if (!result.changed) {
       console.log(`Node ${nodeId} is not configured (no-op).`);
       return;
     }
-    if (flags["dry-run"]) {
-      console.log(`Dry run: would remove node ${nodeId}`);
-      return;
-    }
-    if (typeof flags.backup === "string") {
-      await backupProtected(secure, currentText, resolve(flags.backup));
-    }
-    await secure.replaceProtectedFile(
-      hubConfigPath,
-      JSON.stringify(result.value, null, 2) + "\n"
-    );
     console.log(`Removed node ${nodeId} from protected Hub config.`);
     return;
   }
 
   if (command === "check") {
-    const hubConfigPath = resolve(requireFlag(flags, "hub-config"));
+    const hubConfigPath = resolve(requireStringFlag(flags, "hub-config"));
     const raw = config.parseHubConfigObject(
       JSON.parse(secure.readProtectedFileSync(hubConfigPath))
     );
     const validated = config.validateHubConfigValue(raw);
     console.log("Hub configuration: OK");
+    console.log(
+      `Read-only staging mode: ${validated.readOnly ? "yes" : "no (explicit writable)"}`
+    );
     console.log(`Nodes: ${validated.nodes.length}`);
     for (const node of validated.nodes) {
       console.log(

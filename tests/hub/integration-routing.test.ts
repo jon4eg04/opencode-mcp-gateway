@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -489,6 +490,27 @@ describe("Hub integration routing and aggregation", () => {
       failureCategory: "backend_unavailable"
     });
     expect(health.nodes[1]).toMatchObject({ nodeId: "node-beta", status: "ok" });
+    const downProjects = expectSuccess(
+      await callTool(f.connection, "list_projects", {})
+    );
+    expect(downProjects.projects[0]).toMatchObject({
+      id: "project-alpha",
+      available: false,
+      status: "limited",
+      issue: "backend_unavailable"
+    });
+    expect(downProjects.projects[1]).toMatchObject({
+      id: "project-beta",
+      available: true,
+      status: "available"
+    });
+    expect(downProjects.nodes[0]).toMatchObject({
+      nodeId: "node-alpha",
+      status: "limited",
+      availableProjectCount: 0,
+      issue: "backend_unavailable"
+    });
+    expect(downProjects.partial).toBe(true);
     const beta = expectSuccess(
       await callTool(f.connection, "opencode_get_session", {
         projectId: "project-beta",
@@ -500,5 +522,40 @@ describe("Hub integration routing and aggregation", () => {
       projectId: "project-alpha"
     });
     expectToolError(alpha, "UPSTREAM_UNAVAILABLE");
+  });
+
+  it("reports missing project directories as limited/unavailable consistently in health and list_projects", async () => {
+    const f = await fixture();
+    const moved = `${f.projectA}-moved`;
+    await rename(f.projectA, moved);
+    try {
+      const projects = expectSuccess(
+        await callTool(f.connection, "list_projects", {})
+      );
+      expect(projects.projects[0]).toMatchObject({
+        id: "project-alpha",
+        available: false,
+        status: "limited",
+        issue: "project_unavailable"
+      });
+      expect(projects.projects[1]).toMatchObject({
+        id: "project-beta",
+        available: true,
+        status: "available"
+      });
+      expect(projects.partial).toBe(true);
+      const health = expectSuccess(
+        await callTool(f.connection, "bridge_health", {})
+      );
+      expect(health.status).toBe("degraded");
+      expect(health.nodes[0]).toMatchObject({
+        nodeId: "node-alpha",
+        status: "degraded",
+        failureCategory: "project_unavailable"
+      });
+      expect(health.nodes[1]).toMatchObject({ nodeId: "node-beta", status: "ok" });
+    } finally {
+      await rename(moved, f.projectA);
+    }
   });
 });

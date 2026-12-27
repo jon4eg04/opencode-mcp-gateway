@@ -99,11 +99,16 @@ async function writeHubConfig(value: unknown): Promise<{ root: string; path: str
   return { root, path };
 }
 
-function expectLoadError(path: string, pattern: RegExp, env: NodeJS.ProcessEnv = {}): void {
+function expectLoadError(
+  path: string,
+  pattern: RegExp,
+  env: NodeJS.ProcessEnv = {},
+  extraArgs: string[] = []
+): void {
   let message = "";
   let failed = false;
   try {
-    loadHubConfig(["--config", path], env);
+    loadHubConfig(["--config", path, ...extraArgs], env);
   } catch (error) {
     failed = true;
     message = error instanceof Error ? error.message : String(error);
@@ -249,7 +254,7 @@ describe("Hub configuration validation", () => {
 
     duplicate([nodeA, { ...nodeB, nodeId: "node-a" }]);
     duplicate([nodeA, { ...nodeB, endpoint: nodeA.endpoint }]);
-    duplicate([nodeA, { ...nodeB, endpoint: "http://localhost:9001/mcp" }]);
+    duplicate([nodeA, { ...nodeB, endpoint: "http://127.0.0.2:9001/mcp" }]);
     duplicate([nodeA, { ...nodeB, token: NODE_TOKEN_A }]);
     duplicate([
       { ...nodeA, token: HUB_TOKEN },
@@ -372,7 +377,7 @@ describe("Hub configuration validation", () => {
 
   it("builds a neutral protected init skeleton with a generated Hub secret and no implicit node routes", () => {
     const initial = buildInitialHubConfigObject();
-    expect(initial).toMatchObject({ mode: "hub", nodes: [] });
+    expect(initial).toMatchObject({ mode: "hub", readOnly: true, nodes: [] });
     const parsed = initial as { auth: { token: string }; nodes: unknown[] };
     expect(parsed.nodes).toEqual([]);
     expect(parsed.auth.token).toMatch(/^[0-9a-f]{64}$/);
@@ -384,7 +389,135 @@ describe("Hub configuration validation", () => {
     ) as unknown;
     const validated = validateHubConfigValue(example);
     expect(validated.nodes).toHaveLength(1);
+    expect((example as { readOnly?: unknown }).readOnly).toBe(true);
     expect(JSON.stringify(example)).toMatch(/REPLACE_WITH_/);
     expect(JSON.stringify(example)).not.toMatch(/auth0|password|C:\\\\Users|\/home\//i);
+  });
+
+  it("requires literal loopback IP endpoints and rejects self-route port conflicts", async () => {
+    expectValidationError(
+      singleNode({ endpoint: "http://localhost:9001/mcp" }),
+      /endpoint|loopback/i
+    );
+    expectValidationError(
+      singleNode({ endpoint: "http://[::ffff:127.0.0.1]:9001/mcp" }),
+      /endpoint|loopback|canonical/i
+    );
+    expectValidationError(
+      validHubConfig({
+        server: { host: "127.0.0.1", port: 9001, allowedHosts: ["127.0.0.1"] },
+        nodes: [
+          {
+            nodeId: "self-route",
+            name: "Self route",
+            endpoint: "http://127.0.0.1:9001/mcp",
+            token: NODE_TOKEN_A,
+            projects: [{ projectId: "project-a", name: "Project A" }]
+          }
+        ]
+      }),
+      /port|overlap|self|hub/i
+    );
+
+    const { path } = await writeHubConfig(validHubConfig());
+    expectLoadError(path, /port|overlap|self|hub/i, {}, ["--port", "9001"]);
+    expectLoadError(path, /port|overlap|self|hub/i, { OPENCODE_HUB_PORT: "9001" });
+  });
+
+  it("defaults readOnly to true, preserves explicit writable false and rejects non-booleans", () => {
+    const defaulted = validateHubConfigValue(validHubConfig());
+    expect(defaulted.readOnly).toBe(true);
+    const writable = validateHubConfigValue(validHubConfig({ readOnly: false }));
+    expect(writable.readOnly).toBe(false);
+    expectValidationError(
+      validHubConfig({ readOnly: "false" }),
+      /readOnly|boolean|invalid hub configuration/i
+    );
+  });
+
+  it("rejects unsafe bearer token characters for node and Hub tokens without echoing them", () => {
+    const escapedBackslash = `${"A".repeat(16)}\\${"B".repeat(16)}`;
+    const escapedQuote = `${"C".repeat(16)}"${"D".repeat(16)}`;
+    for (const token of [escapedBackslash, escapedQuote]) {
+      const nodeMessage = expectValidationError(
+        singleNode({ token }),
+        /token|ascii|alphabet|invalid/i
+      );
+      expect(nodeMessage).not.toContain(token);
+      const hubMessage = expectValidationError(
+        validHubConfig({ auth: { mode: "bearer", token } }),
+        /token|ascii|alphabet|invalid/i
+      );
+      expect(hubMessage).not.toContain(token);
+    }
+  });
+
+  it("rejects configs whose worst-case aggregate list_projects envelope would exceed 256 KiB", () => {
+    const longName = "漢".repeat(128);
+    const longNodeId = (prefix: string) => `${prefix}${"_".repeat(64 - prefix.length)}`;
+    const longProjectId = (prefix: string) => `${prefix}${"_".repeat(64 - prefix.length)}`;
+    const nodes = Array.from({ length: 16 }, (_, nodeIndex) => {
+      const nodeId = longNodeId(`node${nodeIndex}`);
+      return {
+        nodeId,
+        name: longName,
+        endpoint: `http://127.0.0.1:${9100 + nodeIndex}/mcp`,
+        token: `node-token-${nodeIndex}-${"x".repeat(48)}`,
+        projects: Array.from({ length: 8 }, (_, projectIndex) => ({
+          projectId: longProjectId(`project${nodeIndex}x${projectIndex}`),
+          name: longName
+        }))
+      };
+    });
+    const message = expectValidationError(
+      validHubConfig({ nodes }),
+      /aggregate|output|256|size|large|bound/i
+    );
+    expect(message).not.toContain("node-token-");
+
+    const maxAllowedSingle = validateHubConfigValue(
+      singleNode({
+        nodeId: longNodeId("node"),
+        name: longName,
+        projects: [
+          { projectId: longProjectId("project"), name: longName }
+        ]
+      })
+    );
+    expect(maxAllowedSingle.nodes[0]?.name).toBe(longName);
+
+    const maxCountsShortNames = Array.from({ length: 16 }, (_, nodeIndex) => ({
+      nodeId: `n${nodeIndex}`,
+      name: `N${nodeIndex}`,
+      endpoint: `http://127.0.0.1:${9200 + nodeIndex}/mcp`,
+      token: `short-node-token-${nodeIndex}-${"y".repeat(48)}`,
+      projects: Array.from({ length: 8 }, (_, projectIndex) => ({
+        projectId: `p${nodeIndex}x${projectIndex}`,
+        name: `P${nodeIndex}x${projectIndex}`
+      }))
+    }));
+    expect(validateHubConfigValue(validHubConfig({ nodes: maxCountsShortNames })).nodes).toHaveLength(16);
+  });
+
+  it("rejects configured operator display data containing known tokens or endpoints without echoing secrets", () => {
+    const nameMessage = expectValidationError(
+      singleNode({ name: `Operator ${NODE_TOKEN_A}` }),
+      /display|protected|secret|token/i
+    );
+    expect(nameMessage).not.toContain(NODE_TOKEN_A);
+    const projectMessage = expectValidationError(
+      singleNode({
+        projects: [
+          { projectId: "project-a", name: `Leak ${HUB_TOKEN}` }
+        ]
+      }),
+      /display|protected|secret|token/i
+    );
+    expect(projectMessage).not.toContain(HUB_TOKEN);
+    const endpointMessage = expectValidationError(
+      singleNode({ name: "Leak http://127.0.0.1:9001/mcp" }),
+      /display|protected|secret|endpoint/i
+    );
+    expect(endpointMessage).not.toContain("http://127.0.0.1:9001/mcp");
   });
 });

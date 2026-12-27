@@ -121,10 +121,14 @@ async function main(): Promise<void> {
     const config = loadHubConfig(rest);
     const runtime = new HubRuntime(config);
     try {
-      const health = await runtime.getHealth();
+      const report = await runtime.getStatus();
+      const { health, projects } = report;
       console.log("Hub configuration: OK");
       console.log("Mode: hub");
       console.log(`Auth mode: ${config.auth.mode}`);
+      console.log(
+        `Read-only staging mode: ${config.readOnly ? "yes (mutation tools disabled)" : "no (explicit writable)"}`
+      );
       console.log(`Nodes: ${health.nodes.length}`);
       for (const node of health.nodes) {
         const details = [
@@ -135,11 +139,19 @@ async function main(): Promise<void> {
         ].filter((value): value is string => value !== undefined);
         console.log(`  - ${node.nodeId}: ${details.join(", ")}`);
       }
+      console.log(
+        `Projects: ${projects.projects.filter((project) => project.available).length}/${projects.projects.length} available`
+      );
+      for (const project of projects.projects) {
+        console.log(
+          `  - ${project.id}: ${project.status}${project.issue ? ` (${project.issue})` : ""} [node ${project.nodeId}]`
+        );
+      }
       console.log(`Aggregate status: ${health.status}`);
       console.log(
         `MCP instructions: ${config.instructions.text.length} chars (${config.instructions.source})`
       );
-      if (health.status !== "ok") {
+      if (health.status !== "ok" || projects.partial) {
         process.exitCode = 1;
       }
     } finally {
@@ -165,7 +177,9 @@ async function main(): Promise<void> {
     process.once("SIGTERM", shutdown);
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : config.server.port;
-    console.log(`Hub listening on http://${config.server.host}:${port}/mcp`);
+    console.log(
+      `Hub listening on http://${config.server.host}:${port}/mcp (${config.readOnly ? "read-only staging" : "explicit writable"})`
+    );
     return;
   }
 
