@@ -4,6 +4,10 @@ import { OpencodeClient, OpencodeClientError } from "../opencode/client.js";
 import type { ProjectRegistry } from "../security/projects.js";
 import type { SessionAccessor } from "../sessions/accessor.js";
 import { registerToolCatalog, type ToolHandlerMap } from "./catalog.js";
+import {
+  NATIVE_PERMISSION_CAPABILITY_ID,
+  TOOL_CAPABILITY_IDS
+} from "./capabilities.js";
 import { omitExperimentalToolExecution } from "./sdk-compat.js";
 
 export type RegisterContext = {
@@ -38,22 +42,6 @@ async function probeBackendHealth(config: GatewayConfig): Promise<BackendHealth>
     return { available: false, compatible: false, errorCode: "UPSTREAM_UNAVAILABLE" };
   }
 }
-
-const VERIFIED_CAPABILITIES = [
-  "project_registry",
-  "opencode_v2_info",
-  "session_list_get_create",
-  "session_send_message_async",
-  "session_status",
-  "session_messages",
-  "session_abort",
-  "capabilities_model_agent_discovery",
-  "session_switch_model_agent",
-  "session_list_permissions_forms",
-  "session_turn_diff",
-  "scoped_file_read_find",
-  "vcs_status"
-] as const;
 
 const LIMITATIONS = [
   "Send, abort, and model/agent switching require a Gateway-managed session, explicit projects[].allowedSessionIds, or projects[].allowAllSessions: true. Gateway inherits native OpenCode permissions and never matches or edits session policy; project scope, provenance, parent/fork restrictions, busy guards and foreign-project isolation still apply.",
@@ -101,14 +89,14 @@ export function createBridgeMcpServer(ctx: RegisterContext): McpServer {
         authMode: ctx.config.auth?.mode ?? "bearer",
         backend,
         capabilities: [
-          ...VERIFIED_CAPABILITIES.map((id) => ({
+          ...TOOL_CAPABILITY_IDS.map((id) => ({
             id,
             available: id === "project_registry" ? true : backendDependent,
             verification: "live",
             scope: "mcp_tool_semantics"
           })),
           {
-            id: "model_tool_action_enforcement",
+            id: NATIVE_PERMISSION_CAPABILITY_ID,
             available: backendDependent,
             verification: "live",
             scope: "native_permission_enforcement"

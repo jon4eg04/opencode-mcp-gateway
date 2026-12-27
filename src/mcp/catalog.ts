@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { normalizeObjectSchema } from "@modelcontextprotocol/sdk/server/zod-compat.js";
+import { objectFromShape } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { z } from "zod/v4";
 import type { JsonValue } from "../types.js";
@@ -24,6 +24,12 @@ export type ToolName =
   | "opencode_read_file"
   | "opencode_find_files"
   | "opencode_vcs_status";
+
+export type ProjectToolName = Exclude<ToolName, "bridge_health" | "list_projects">;
+
+export function isProjectToolName(name: ToolName): name is ProjectToolName {
+  return name !== "bridge_health" && name !== "list_projects";
+}
 
 export type ToolAnnotations = {
   readOnlyHint: boolean;
@@ -74,9 +80,24 @@ export const LOCAL_TOOL_NAMES: readonly ToolName[] = [
   "opencode_vcs_status"
 ];
 
-export const PROJECT_TOOL_NAMES: readonly ToolName[] = LOCAL_TOOL_NAMES.filter(
-  (name) => name !== "bridge_health" && name !== "list_projects"
-);
+export const PROJECT_TOOL_NAMES: readonly ProjectToolName[] = [
+  "opencode_list_sessions",
+  "opencode_get_session",
+  "opencode_create_session",
+  "opencode_send_message",
+  "opencode_get_session_status",
+  "opencode_get_messages",
+  "opencode_abort",
+  "opencode_capabilities",
+  "opencode_set_model",
+  "opencode_set_agent",
+  "opencode_list_permissions",
+  "opencode_list_forms",
+  "opencode_get_diff",
+  "opencode_read_file",
+  "opencode_find_files",
+  "opencode_vcs_status"
+];
 
 export const WRITE_TOOL_NAMES: ReadonlySet<ToolName> = new Set<ToolName>([
   "opencode_create_session",
@@ -387,8 +408,7 @@ let cachedLocalContract: readonly LocalToolContractEntry[] | undefined;
 export function getLocalToolContract(): readonly LocalToolContractEntry[] {
   if (cachedLocalContract) return cachedLocalContract;
   cachedLocalContract = TOOL_DEFINITIONS.map((definition) => {
-    const normalized = normalizeObjectSchema(definition.inputSchema);
-    if (!normalized) throw new Error(`Tool ${definition.name} has no object input schema`);
+    const normalized = objectFromShape(definition.inputSchema);
     return {
       name: definition.name,
       inputSchema: toJsonSchemaCompat(normalized, {
