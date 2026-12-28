@@ -8,6 +8,9 @@ export const MAX_INSTRUCTIONS_BYTES = 16 * 1024;
 export const DEFAULT_INSTRUCTIONS_PATH = fileURLToPath(
   new URL("../../MCP-INSTRUCTIONS.md", import.meta.url)
 );
+export const DEFAULT_HUB_INSTRUCTIONS_PATH = fileURLToPath(
+  new URL("../../MCP-HUB-INSTRUCTIONS.md", import.meta.url)
+);
 
 export type LoadedInstructions = {
   source: "default" | "override";
@@ -18,14 +21,15 @@ export type LoadedInstructions = {
 
 export function loadInstructions(
   overridePath?: string,
-  baseDirectory?: string
+  baseDirectory?: string,
+  defaultPath: string = DEFAULT_INSTRUCTIONS_PATH
 ): LoadedInstructions {
   const source: "default" | "override" = overridePath ? "override" : "default";
   const path = overridePath
     ? isAbsolute(overridePath)
       ? resolve(overridePath)
       : resolve(baseDirectory ?? process.cwd(), overridePath)
-    : DEFAULT_INSTRUCTIONS_PATH;
+    : defaultPath;
 
   let buffer: Buffer;
   try {

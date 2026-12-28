@@ -38,7 +38,7 @@ export type ResolvedRelativePath = {
   blockedByPolicy: boolean;
 };
 
-const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function pathKey(path: string): string {
   return (process.platform === "win32" ? path.toLowerCase() : path);

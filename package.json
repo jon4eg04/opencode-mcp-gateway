@@ -10,7 +10,10 @@
   "files": [
     "dist",
     "MCP-INSTRUCTIONS.md",
+    "MCP-HUB-INSTRUCTIONS.md",
     "gateway.config.example.json",
+    "hub.config.example.json",
+    "scripts/hub-node-enroll.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -20,6 +23,11 @@
     "start": "node dist/cli.js start",
     "init": "node dist/cli.js init",
     "doctor": "node dist/cli.js doctor",
+    "hub:start": "node dist/cli.js hub-start",
+    "hub:init": "node dist/cli.js hub-init",
+    "hub:doctor": "node dist/cli.js hub-doctor",
+    "hub:enroll": "node scripts/hub-node-enroll.mjs",
+    "smoke:hub": "tsx tests/hub/synthetic-smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",

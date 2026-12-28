@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { listenOnFreeTestPort } from "../helpers/test-port.js";
 import {
   VALID_TOKEN,
   freePort,
@@ -71,12 +72,7 @@ async function startMetadataServer(
     res.writeHead(result.status, { "content-type": "application/json" });
     res.end(JSON.stringify(result.body));
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
+  const port = await listenOnFreeTestPort(server);
   return {
     issuerRoot: `http://127.0.0.1:${port}`,
     close: async () => {

@@ -73,7 +73,7 @@ const subjectSchema = z
   })
   .strict();
 
-const authSchema = z
+export const authSchema = z
   .object({
     mode: z.enum(["bearer", "oauth2"]).optional(),
     token: z.string().optional(),
@@ -86,7 +86,7 @@ const authSchema = z
   })
   .strict();
 
-const serverSchema = z
+export const serverSchema = z
   .object({
     host: z.string().min(1).optional(),
     port: z.number().int().min(1).max(65535).optional(),
@@ -134,7 +134,7 @@ function isLegacyEnvKey(key: string): boolean {
   return key.startsWith("OPENCODE_BRIDGE_") || LEGACY_ENV_KEYS.has(key);
 }
 
-function assertNoLegacyEnvironment(env: NodeJS.ProcessEnv): void {
+export function assertNoLegacyEnvironment(env: NodeJS.ProcessEnv): void {
   const legacy = Object.keys(env).filter(
     (key) => isLegacyEnvKey(key) && typeof env[key] === "string" && env[key] !== ""
   );
@@ -145,7 +145,7 @@ function assertNoLegacyEnvironment(env: NodeJS.ProcessEnv): void {
   }
 }
 
-function parsePort(value: string, source: string): number {
+export function parsePort(value: string, source: string): number {
   if (!/^\d+$/.test(value)) throw new UserError(`${source} must be an integer port`);
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -228,7 +228,7 @@ function parseUrl(value: string, label: string): URL {
   }
 }
 
-function validateLoopbackBackendUrl(value: string): string {
+export function validateLoopbackBackendUrl(value: string): string {
   const url = parseUrl(value, "OpenCode backend");
   if (url.protocol !== "http:" || !isLoopbackHostname(url.hostname)) {
     throw new UserError("OpenCode backend URL must use http on a loopback host");
@@ -254,7 +254,7 @@ function validateOriginUrl(value: string, label: string, allowHttpLoopback: bool
   return value;
 }
 
-function resolveAuth(
+export function resolveAuth(
   rawAuth: z.infer<typeof authSchema> | undefined,
   env: NodeJS.ProcessEnv
 ): AuthConfig {
@@ -321,7 +321,7 @@ function resolveAuth(
   return { mode: "bearer", token };
 }
 
-function formatZodError(error: z.ZodError): string {
+export function formatZodError(error: z.ZodError): string {
   return error.issues
     .map((issue) => `${issue.path.join(".") || "config"}: ${issue.message}`)
     .join("; ");
